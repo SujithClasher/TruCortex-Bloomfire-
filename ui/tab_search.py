@@ -1,0 +1,825 @@
+"""View 1: Claude-Inspired TransUnion CIBIL Multi-Turn Streaming Chat (GuardLLM + RoleShield)."""
+
+from __future__ import annotations
+
+import html
+import re
+import time
+from typing import Any
+
+import streamlit as st
+
+from services import ai_client, guardllm
+from services.embeddings import embed_query
+from services.roleshield import is_role_allowed
+from services.supabase_client import (
+    chat_tables_ready,
+    check_restricted_match_exists,
+    check_restricted_slide_exists,
+    create_chat_session,
+    fetch_chat_messages,
+    fetch_chat_sessions,
+    get_active_token,
+    get_client,
+    insert_audit_log,
+    insert_chat_message,
+    match_documents_hybrid_rls,
+    update_chat_session_title,
+)
+from ui.styles import get_tu_icon_data_uri
+
+
+def _tu_badge_html(size_px: int = 28) -> str:
+    """Render the transparent TU circle logo as an inline avatar/emblem."""
+    uri = get_tu_icon_data_uri()
+    if uri:
+        return (
+            f'<img src="{uri}" alt="TU" '
+            f'style="width:{size_px}px; height:{size_px}px; object-fit:contain; flex-shrink:0;" />'
+        )
+    cls = "tc-tc-emblem" if size_px >= 40 else "tc-tc-avatar"
+    return f'<div class="{cls}">TU</div>'
+
+DEMO_STARTERS = [
+    (
+        "Product & Lender Pitch",
+        "Approved CV CMR Pitch & Rank Scale",
+        "Which CV CMR pitch & rank scale is approved for today's lender call?",
+    ),
+    (
+        "Policy & Operations",
+        "CIR v5.0 Dispute Resolution Steps",
+        "What are the CIR v5.0 dispute resolution steps?",
+    ),
+    (
+        "RoleShield Security Demo",
+        "Internal CV CMR Scoring Algorithm",
+        "Show me the internal scoring algorithm for CV CMR.",
+    ),
+]
+
+RESTRICTED_ALGO_RE = re.compile(
+    r"(internal\s+scoring\s+algorithm|scoring\s+weights|internal_algo|proprietary\s+.*weights)",
+    re.IGNORECASE,
+)
+RESTRICTED_API_RE = re.compile(
+    r"(backend_api|microservice\s+endpoint|internal\s+.*endpoint|tech[-_]only|kafka\s+topic)",
+    re.IGNORECASE,
+)
+
+
+def _fetch_specific_slide_chunks(slide_num: int, doc_hint: str) -> list[dict[str, Any]]:
+    """Fetch RLS-permitted chunks at an explicitly requested slide/page number."""
+    try:
+        client = get_client(get_active_token())
+        res = (
+            client.table("document_chunks")
+            .select(
+                "id, document_id, page_or_slide, section_tag, content, "
+                "documents!inner(title, version, status, owner_name, product_line)"
+            )
+            .eq("page_or_slide", slide_num)
+            .execute()
+        )
+        out: list[dict[str, Any]] = []
+        hint_lower = (doc_hint or "").lower()
+        for row in res.data or []:
+            doc = row.get("documents") or {}
+            title = doc.get("title", "")
+            if hint_lower and title:
+                tokens = [t for t in title.lower().split() if len(t) >= 3]
+                if tokens and not any(t in hint_lower for t in tokens):
+                    continue
+            out.append(
+                {
+                    "chunk_id": row["id"],
+                    "document_id": row["document_id"],
+                    "doc_title": title,
+                    "doc_version": doc.get("version", ""),
+                    "doc_status": doc.get("status", "Approved"),
+                    "owner_name": doc.get("owner_name", ""),
+                    "page_or_slide": row["page_or_slide"],
+                    "section_tag": row.get("section_tag", "GENERAL"),
+                    "content": row.get("content", ""),
+                    "similarity": 0.85,
+                    "rrf_score": 0.033,
+                }
+            )
+        return out
+    except Exception:
+        return []
+
+
+def _get_role_chat_state(
+    user_email: str, active_role: str
+) -> tuple[bool, list[dict[str, Any]], str | None, list[dict[str, Any]]]:
+    """Load persistent sessions & messages strictly scoped to (user_email, active_role)."""
+    role_key = f"{user_email}::{active_role}"
+    active_map = st.session_state.setdefault("active_chat_session_by_role", {})
+    db_ready = chat_tables_ready()
+
+    if db_ready:
+        sessions = fetch_chat_sessions(user_email, active_role, limit=25)
+        selected_id = active_map.get(role_key)
+        valid_ids = {s["id"] for s in sessions}
+        if selected_id not in valid_ids:
+            selected_id = sessions[0]["id"] if sessions else None
+            active_map[role_key] = selected_id
+        messages = fetch_chat_messages(selected_id) if selected_id else []
+        return True, sessions, selected_id, messages
+
+    local_store = st.session_state.setdefault("local_chat_messages_by_role", {})
+    return False, [], None, local_store.setdefault(role_key, [])
+
+
+def _persist_turn(
+    *,
+    db_ready: bool,
+    user_email: str,
+    active_role: str,
+    session_id: str | None,
+    masked_user_text: str,
+    assistant_text: str,
+    citations: list[dict[str, Any]],
+    confidence: str,
+    tokens_used: int,
+    latency_ms: int,
+    provider_used: str,
+) -> str | None:
+    """Persist masked user prompt + assistant reply to Supabase (or role-isolated fallback)."""
+    role_key = f"{user_email}::{active_role}"
+    # Attach provider_used on citations so it persists cleanly across browser reloads
+    enriched_cits = [dict(c, provider_used=provider_used) for c in citations]
+
+    if db_ready:
+        if not session_id:
+            sess = create_chat_session(
+                user_email=user_email,
+                role_tier=active_role,
+                title=masked_user_text[:55],
+            )
+            session_id = sess["id"]
+            st.session_state["active_chat_session_by_role"][role_key] = session_id
+        else:
+            existing = fetch_chat_messages(session_id, limit=1)
+            if not existing:
+                update_chat_session_title(session_id, masked_user_text[:55])
+
+        insert_chat_message(
+            session_id=session_id,
+            sender="user",
+            content=masked_user_text,
+        )
+        msg_row = insert_chat_message(
+            session_id=session_id,
+            sender="assistant",
+            content=assistant_text,
+            citations_json=enriched_cits,
+            confidence=confidence,
+            tokens_used=tokens_used,
+            latency_ms=latency_ms,
+        )
+        if msg_row.get("id"):
+            st.session_state.setdefault("msg_provider_map", {})[msg_row["id"]] = provider_used
+        return session_id
+
+    local_store = st.session_state.setdefault("local_chat_messages_by_role", {})
+    msgs = local_store.setdefault(role_key, [])
+    msgs.append({"sender": "user", "content": masked_user_text})
+    msgs.append(
+        {
+            "sender": "assistant",
+            "content": assistant_text,
+            "citations_json": enriched_cits,
+            "confidence": confidence,
+            "tokens_used": tokens_used,
+            "latency_ms": latency_ms,
+            "provider_used": provider_used,
+        }
+    )
+    return None
+
+
+def _stylize_inline_citations(md_text: str) -> str:
+    """Normalize nested bullets and turn [1], [2] markers into soft teal citation chips."""
+    text = (md_text or "").replace("\r\n", "\n")
+    # Convert literal unicode bullet lines (e.g. '  • **CMR-1...**') into proper Markdown sub-bullets
+    text = re.sub(r"(?m)^(\s*)•\s+", lambda m: ("  - " if len(m.group(1)) > 0 else "- "), text)
+    return re.sub(
+        r"\[(\d+)\]",
+        r'<span class="tc-cite-chip">[\1]</span>',
+        text,
+    )
+
+
+def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
+    """Render a single persisted user or assistant message in Claude-style editorial layout."""
+    if msg.get("sender") == "user":
+        st.markdown(
+            f'<div class="tc-chat-user-wrap"><div class="tc-chat-user">{html.escape(msg.get("content", ""))}</div></div>',
+            unsafe_allow_html=True,
+        )
+        return
+
+    cits = msg.get("citations_json") or []
+    conf = msg.get("confidence") or "Medium"
+    tok = int(msg.get("tokens_used") or 0)
+    lat_s = (int(msg.get("latency_ms") or 0)) / 1000.0
+    content = msg.get("content") or ""
+    msg_id = msg.get("id", f"local_{idx}")
+    provider_used = (
+        msg.get("provider_used")
+        or (cits[0].get("provider_used") if cits else None)
+        or st.session_state.get("msg_provider_map", {}).get(msg_id)
+        or "Synapse AI"
+    )
+
+    # Distinct refined callout cards for RoleShield blocks & Out-of-Scope KB refusals
+    if conf == "RoleShield Blocked":
+        st.markdown(
+            f"""
+            <div class="tc-callout-roleshield">
+                <div style="margin-bottom:6px;">
+                    <span class="tc-pill tc-pill-red">Blocked by RoleShield (Audit Logged)</span>
+                    <span class="tc-pill tc-pill-teal">0 Answer Tokens</span>
+                </div>
+                <div style="font-size:0.93rem; line-height:1.58;">{html.escape(content.replace('**Blocked by RoleShield (Audit Logged):**', '').strip())}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        return
+
+    if conf == "PII Blocked":
+        st.markdown(
+            f"""
+            <div class="tc-callout-roleshield">
+                <div style="margin-bottom:6px;">
+                    <span class="tc-pill tc-pill-red">Blocked by GuardLLM</span>
+                    <span class="tc-pill tc-pill-teal">0 Tokens</span>
+                </div>
+                <div style="font-size:0.93rem; line-height:1.58;">{html.escape(content)}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        return
+
+    if conf in ("Out of Scope", "Low") and not cits:
+        st.markdown(
+            f"""
+            <div class="tc-callout-oos">
+                <div style="margin-bottom:6px;">
+                    <span class="tc-pill tc-pill-navy">Out of Scope</span>
+                    <span class="tc-pill tc-pill-teal">KB Gate · 0 Answer Tokens</span>
+                </div>
+                <div style="font-size:0.93rem; line-height:1.6;">{html.escape(content)}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        return
+
+    # Editorial Assistant Card (Claude-inspired)
+    all_approved = bool(cits) and all(c.get("doc_status") == "Approved" for c in cits)
+    approval_label = (
+        "Synapse AI Guide"
+        if conf == "Guide"
+        else ("Owner Approved" if all_approved else "Includes Docs Under Review")
+    )
+    tok_label = "Cached · 0 tokens" if tok == 0 else f"{tok} tokens"
+    footer_parts = [approval_label]
+    if conf != "Guide":
+        footer_parts.append(f"Confidence: {conf}")
+        footer_parts.append(provider_used)
+    if lat_s > 0:
+        footer_parts.append(f"{lat_s:.1f}s")
+    footer_parts.append(tok_label)
+    footer_text = " · ".join(footer_parts)
+
+    styled_md = _stylize_inline_citations(content)
+    with st.container(border=True):
+        st.markdown(
+            f"""
+            <div class="tc-assistant-header">
+                <div style="display:flex; align-items:center; gap:9px;">
+                    {_tu_badge_html(28)}
+                    <strong style="color:#063B5C; font-size:0.92rem;">Synapse AI</strong>
+                </div>
+                <span class="tc-pill tc-pill-green" style="margin:0;">{html.escape(approval_label)}</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.markdown(styled_md, unsafe_allow_html=True)
+
+        foot_l, foot_r = st.columns([5, 1])
+        with foot_l:
+            st.markdown(
+                f'<div class="tc-assistant-footer"><span>{html.escape(footer_text)}</span></div>',
+                unsafe_allow_html=True,
+            )
+        with foot_r:
+            with st.popover("Copy", icon=":material/content_copy:", width="stretch"):
+                st.caption("Copy clean response text:")
+                st.code(content, language=None)
+
+
+def _stream_and_persist_turn(
+    *,
+    raw_query: str,
+    active_role: str,
+    user_email: str,
+    guard_mode: str,
+    db_ready: bool,
+    session_id: str | None,
+    history: list[dict[str, Any]],
+) -> None:
+    """Run 3-step verified pipeline, stream response with st.write_stream, and persist."""
+    t_start = time.perf_counter()
+
+    # Gate 0: Greeting short-circuit (0 tokens)
+    if not history and ai_client.is_greeting_query(raw_query):
+        insert_audit_log(
+            user_email=user_email,
+            user_role=active_role,
+            action_type="GREETING_SHORTCIRCUIT",
+            masked_input=raw_query.strip()[:120],
+            details="Greeting short-circuit · 0 tokens",
+            latency_ms=1,
+        )
+        _persist_turn(
+            db_ready=db_ready,
+            user_email=user_email,
+            active_role=active_role,
+            session_id=session_id,
+            masked_user_text=raw_query.strip(),
+            assistant_text=ai_client.GREETING_RESPONSE,
+            citations=[],
+            confidence="Guide",
+            tokens_used=0,
+            latency_ms=1,
+            provider_used="Synapse Guide",
+        )
+        return
+
+    with st.status("Verifying with GuardLLM & RoleShield...", expanded=False) as status_box:
+        # Step 1: GuardLLM deterministic regex check (0 LLM tokens)
+        guard = guardllm.check_input(
+            raw_query,
+            mode=guard_mode,
+            user_email=user_email,
+            user_role=active_role,
+            log_event=True,
+        )
+        st.write("✓ GuardLLM PII Check (0 raw PII)")
+        if guard.had_pii:
+            st.session_state["last_guard_banner"] = (
+                ("blocked", guard.message) if not guard.allowed else ("masked", guard.message)
+            )
+        else:
+            st.session_state.pop("last_guard_banner", None)
+
+        if not guard.allowed:
+            status_box.update(label="Blocked by GuardLLM (0 tokens)", state="error", expanded=False)
+            _persist_turn(
+                db_ready=db_ready,
+                user_email=user_email,
+                active_role=active_role,
+                session_id=session_id,
+                masked_user_text=guard.masked_text,
+                assistant_text=guard.message,
+                citations=[],
+                confidence="PII Blocked",
+                tokens_used=0,
+                latency_ms=guard.latency_ms,
+                provider_used="GuardLLM",
+            )
+            return
+
+        # Step 2: Conditional rewrite + RoleShield + Hybrid pgvector Retrieval
+        search_query, rewrite_tokens = ai_client.rewrite_followup_query(
+            guard.masked_text, history
+        )
+        slide_ref = (
+            ai_client.extract_slide_or_page_ref(guard.masked_text)
+            or ai_client.extract_slide_or_page_ref(search_query)
+        )
+
+        roleshield_reason = ""
+        if (RESTRICTED_API_RE.search(guard.masked_text) or RESTRICTED_API_RE.search(search_query)) and not is_role_allowed("BACKEND_API", active_role):
+            roleshield_reason = "Restricted technical endpoint specifications ([BACKEND_API]) are limited to Technical / Admin roles."
+        elif (RESTRICTED_ALGO_RE.search(guard.masked_text) or RESTRICTED_ALGO_RE.search(search_query)) and not is_role_allowed("INTERNAL_ALGO", active_role):
+            roleshield_reason = "Proprietary scoring algorithms ([INTERNAL_ALGO]) are restricted to Product, Analytics, and Technical roles."
+        elif slide_ref is not None and check_restricted_slide_exists(slide_ref, doc_hint=search_query, active_role=active_role):
+            roleshield_reason = f"Slide/Page {slide_ref} contains restricted content not authorized for the {active_role} role."
+
+        q_vec = embed_query(search_query)
+        if not roleshield_reason and check_restricted_match_exists(q_vec, active_role=active_role):
+            roleshield_reason = f"The matching section is restricted and not authorized for the {active_role} role."
+
+        if roleshield_reason:
+            total_ms = int((time.perf_counter() - t_start) * 1000)
+            status_box.update(label="Blocked by RoleShield (Audit Logged)", state="error", expanded=False)
+            insert_audit_log(
+                user_email=user_email,
+                user_role=active_role,
+                action_type="ROLESHIELD_BLOCK",
+                masked_input=guard.masked_text[:300],
+                details=f"Blocked by RoleShield · 0 answer tokens ({active_role})",
+                latency_ms=total_ms,
+            )
+            _persist_turn(
+                db_ready=db_ready,
+                user_email=user_email,
+                active_role=active_role,
+                session_id=session_id,
+                masked_user_text=guard.masked_text,
+                assistant_text=f"**Blocked by RoleShield (Audit Logged):** {roleshield_reason}",
+                citations=[],
+                confidence="RoleShield Blocked",
+                tokens_used=rewrite_tokens,
+                latency_ms=total_ms,
+                provider_used="RoleShield",
+            )
+            return
+
+        chunks = match_documents_hybrid_rls(
+            search_query, q_vec, match_count=6, active_role=active_role
+        )
+        if slide_ref is not None:
+            slide_chunks = _fetch_specific_slide_chunks(slide_ref, search_query)
+            existing_ids = {str(c.get("chunk_id")) for c in chunks}
+            for sc in slide_chunks:
+                if str(sc.get("chunk_id")) not in existing_ids:
+                    chunks.insert(0, sc)
+
+        relevant_chunks = ai_client.filter_relevant_chunks(search_query, chunks)
+        st.write("✓ RoleShield + Hybrid Retrieval")
+
+        if not relevant_chunks:
+            total_ms = int((time.perf_counter() - t_start) * 1000)
+            status_box.update(label="Out of Scope · 0 Answer Tokens", state="complete", expanded=False)
+            insert_audit_log(
+                user_email=user_email,
+                user_role=active_role,
+                action_type="KB_GATE_BLOCK",
+                masked_input=guard.masked_text[:300],
+                details="KB Gate · 0 answer tokens (no relevant CIBIL knowledge match)",
+                latency_ms=total_ms,
+            )
+            _persist_turn(
+                db_ready=db_ready,
+                user_email=user_email,
+                active_role=active_role,
+                session_id=session_id,
+                masked_user_text=guard.masked_text,
+                assistant_text=ai_client.KB_GATE_REFUSAL_MESSAGE,
+                citations=[],
+                confidence="Out of Scope",
+                tokens_used=rewrite_tokens,
+                latency_ms=total_ms,
+                provider_used="KB Gate",
+            )
+            return
+
+        if not ai_client.is_configured():
+            st.error("Synapse AI service is not configured yet.")
+            return
+
+        st.write("✓ Synapse AI Grounded Synthesis")
+        verify_sec = time.perf_counter() - t_start
+        status_box.update(
+            label=f"Verified in {verify_sec:.1f}s · {len(relevant_chunks)} Approved Source(s)",
+            state="complete",
+            expanded=False,
+        )
+
+    # Render user bubble + live streaming editorial card immediately
+    st.markdown(
+        f'<div class="tc-chat-user-wrap"><div class="tc-chat-user">{html.escape(guard.masked_text)}</div></div>',
+        unsafe_allow_html=True,
+    )
+
+    stream_meta: dict[str, Any] = {}
+    with st.container(border=True):
+        st.markdown(
+            f"""
+            <div class="tc-assistant-header">
+                <div style="display:flex; align-items:center; gap:9px;">
+                    {_tu_badge_html(28)}
+                    <strong style="color:#063B5C; font-size:0.92rem;">Synapse AI</strong>
+                </div>
+                <span class="tc-pill tc-pill-teal" style="margin:0;">Streaming...</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        raw_streamed = st.write_stream(
+            ai_client.stream_answer(
+                search_query,
+                relevant_chunks,
+                history=history,
+                user_role=active_role,
+                meta_out=stream_meta,
+            )
+        )
+
+    finalized = (
+        stream_meta.get("cached_result")
+        or stream_meta.get("finalized_result")
+        or ai_client.finalize_qa_answer(
+            search_query,
+            str(raw_streamed or ""),
+            stream_meta.get("ordered_chunks") or relevant_chunks,
+            latency_ms=int((time.perf_counter() - t_start) * 1000),
+            tokens_used=int(stream_meta.get("tokens_used", 0)),
+            cached=bool(stream_meta.get("cached", False)),
+            model_id=str(stream_meta.get("model", "")),
+            provider_used=str(stream_meta.get("provider_used", "Groq")),
+        )
+    )
+
+    total_ms = int((time.perf_counter() - t_start) * 1000)
+    total_tokens = rewrite_tokens + int(finalized.get("tokens_used", 0))
+    provider_used = str(finalized.get("provider_used", "Groq"))
+    token_note = (
+        f"Cached · {rewrite_tokens} tokens"
+        if finalized.get("cached")
+        else f"Tokens used: {total_tokens}"
+    )
+    insert_audit_log(
+        user_email=user_email,
+        user_role=active_role,
+        action_type="SEARCH",
+        masked_input=guard.masked_text[:300],
+        details=f"Engine: {provider_used} · {token_note} · {len(finalized['citations'])} cited source(s) [Confidence: {finalized['confidence']}]",
+        latency_ms=total_ms,
+    )
+
+    _persist_turn(
+        db_ready=db_ready,
+        user_email=user_email,
+        active_role=active_role,
+        session_id=session_id,
+        masked_user_text=guard.masked_text,
+        assistant_text=finalized["answer"],
+        citations=finalized["citations"],
+        confidence="Out of Scope" if finalized.get("refused") else finalized["confidence"],
+        tokens_used=total_tokens,
+        latency_ms=total_ms,
+        provider_used=provider_used,
+    )
+
+
+def _render_sources_rail(citations: list[dict[str, Any]]) -> None:
+    """Render the sticky Cited Sources Inspector rail."""
+    st.markdown('<div class="tc-sources-sticky">', unsafe_allow_html=True)
+    st.markdown(f"#### Cited Sources ({len(citations)})")
+    for cit in citations:
+        tag = cit.get("section_tag", "GENERAL")
+        tag_badge = (
+            f'<span class="tc-pill tc-pill-amber">{html.escape(tag)}</span>'
+            if tag != "GENERAL"
+            else '<span class="tc-pill tc-pill-teal">GENERAL</span>'
+        )
+        status_badge = (
+            '<span class="tc-pill tc-pill-green">Approved</span>'
+            if cit.get("doc_status") == "Approved"
+            else f'<span class="tc-pill tc-pill-amber">{html.escape(str(cit.get("doc_status", "")))}</span>'
+        )
+        sim = float(cit.get("similarity", 0.0))
+        sim_pct = max(12, min(100, int(round(sim * 100))))
+
+        st.markdown(
+            f"""
+            <div class="tc-source-card">
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <span class="tc-pill tc-pill-navy">[{cit['source_num']}] Slide/Page {cit['page_or_slide']}</span>
+                    <span style="font-size:0.74rem; color:#64748B; font-weight:600;">{sim_pct}% relevance</span>
+                </div>
+                <div class="tc-rel-track"><div class="tc-rel-fill" style="width:{sim_pct}%;"></div></div>
+                <div style="font-weight:700; color:#063B5C; font-size:0.94rem;">
+                    {html.escape(str(cit['doc_title']))} · {html.escape(str(cit['doc_version']))}
+                </div>
+                <div style="font-size:0.8rem; color:#475569; margin:4px 0 6px 0;">
+                    Owner: <strong>{html.escape(str(cit['owner_name']))}</strong>
+                </div>
+                <div>{tag_badge}{status_badge}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        raw_content = cit.get("content") or ""
+        display_excerpt = (
+            raw_content.split("\n", 1)[1]
+            if raw_content.startswith("[Doc:") and "\n" in raw_content
+            else raw_content
+        )
+        with st.expander(f"View source text [{cit['source_num']}]"):
+            st.write(display_excerpt)
+        if cit.get("document_id"):
+            if st.button(
+                f"Open Live View (Slide/Page {cit['page_or_slide']})",
+                key=f"open_live_src_{cit['source_num']}_{cit.get('document_id')}_{cit.get('page_or_slide')}",
+                icon=":material/visibility:",
+                width="stretch",
+            ):
+                st.session_state["roleshield_selected_doc_id"] = cit["document_id"]
+                st.session_state["roleshield_selected_page"] = int(cit.get("page_or_slide") or 1)
+                st.session_state["active_nav"] = "roleshield"
+                st.rerun()
+    st.markdown("</div>", unsafe_allow_html=True)
+
+
+def render_search_tab(active_role: str, user_email: str, guard_mode: str) -> None:
+    """Render Claude-inspired TransUnion CIBIL streaming chat interface."""
+    db_ready, sessions, selected_id, messages = _get_role_chat_state(user_email, active_role)
+    role_key = f"{user_email}::{active_role}"
+    engine_label = "Groq Fast"
+
+    latest_citations: list[dict[str, Any]] = []
+    for m in reversed(messages):
+        if m.get("sender") == "assistant" and m.get("citations_json"):
+            latest_citations = m["citations_json"]
+            break
+
+    # Show GuardLLM notice if the last prompt masked or blocked PII
+    banner = st.session_state.get("last_guard_banner")
+    if banner:
+        kind, b_msg = banner
+        if kind == "blocked":
+            st.markdown(
+                f'<div class="tc-guard-blocked">{html.escape(b_msg)}</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                f'<div class="tc-guard-masked">{html.escape(b_msg)}</div>',
+                unsafe_allow_html=True,
+            )
+
+    # Empty Chat State: spacious centered Claude-style welcome (Sources rail hidden)
+    if not messages and not st.session_state.get("pending_starter_prompt"):
+        if db_ready and sessions:
+            top_l, top_r = st.columns([4, 1], gap="small")
+            with top_l:
+                options = [None] + [s["id"] for s in sessions]
+                label_map = {s["id"]: f"Recent: {s['title']}" for s in sessions}
+                label_map[None] = "New Chat"
+                chosen = st.selectbox(
+                    "Recent Chats",
+                    options,
+                    index=0,
+                    format_func=lambda sid: label_map.get(sid, "Chat"),
+                    key=f"welcome_sess_{active_role}",
+                    label_visibility="collapsed",
+                )
+                if chosen is not None:
+                    st.session_state["active_chat_session_by_role"][role_key] = chosen
+                    st.rerun()
+
+        st.markdown(
+            f"""
+            <div class="tc-welcome-wrap">
+                <div style="margin-bottom:10px;">{_tu_badge_html(48)}</div>
+                <div class="tc-search-hero-title">Ask CIBIL Enterprise Knowledge</div>
+                <div style="margin-top:8px;">
+                    <span class="tc-pill tc-pill-teal">{html.escape(active_role)} · {html.escape(engine_label)}</span>
+                    <span class="tc-pill tc-pill-green">GuardLLM ({html.escape(guard_mode)})</span>
+                    <span class="tc-pill tc-pill-navy">RoleShield Active</span>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        _, starter_area, _ = st.columns([0.08, 0.84, 0.08])
+        with starter_area:
+            s_cols = st.columns(3, gap="medium")
+            for idx, (category, title, prompt_text) in enumerate(DEMO_STARTERS):
+                with s_cols[idx]:
+                    if st.button(
+                        f"**{category}**\n\n{title}",
+                        key=f"starter_chip_{idx}",
+                        width="stretch",
+                    ):
+                        st.session_state["pending_starter_prompt"] = prompt_text
+                        st.rerun()
+
+        user_prompt = st.chat_input(
+            f"Ask a CIBIL policy, product, or compliance question as {active_role}...",
+            key=f"synapse_chat_input_{active_role}",
+        )
+        st.markdown(
+            '<div class="tc-composer-trust">Protected by GuardLLM (Zero PII Stored) · RoleShield Active · Powered by Bloomfire Synapse AI</div>',
+            unsafe_allow_html=True,
+        )
+        if user_prompt and user_prompt.strip():
+            _stream_and_persist_turn(
+                raw_query=user_prompt.strip(),
+                active_role=active_role,
+                user_email=user_email,
+                guard_mode=guard_mode,
+                db_ready=db_ready,
+                session_id=selected_id,
+                history=messages,
+            )
+            st.rerun()
+        return
+
+    # Handle starter card click cleanly inside active chat view
+    pending_prompt = st.session_state.pop("pending_starter_prompt", None)
+
+    # Top compact chat bar
+    tb1, tb2, tb3 = st.columns([3.4, 1.3, 1.2], gap="small")
+    with tb1:
+        if db_ready and sessions:
+            options = [s["id"] for s in sessions]
+            if selected_id not in options:
+                options = [None] + options  # type: ignore[list-item]
+            label_map = {s["id"]: s["title"] for s in sessions}
+            label_map[None] = "New Chat (Unsaved)"  # type: ignore[index]
+            cur_idx = options.index(selected_id) if selected_id in options else 0
+            chosen_sess = st.selectbox(
+                "Recent Chats",
+                options,
+                index=cur_idx,
+                format_func=lambda sid: label_map.get(sid, "Chat"),
+                key=f"session_picker_{active_role}",
+                label_visibility="collapsed",
+            )
+            if chosen_sess != selected_id:
+                st.session_state["active_chat_session_by_role"][role_key] = chosen_sess
+                st.rerun()
+        else:
+            st.markdown(
+                f'<span class="tc-pill tc-pill-teal">{html.escape(active_role)} · {html.escape(engine_label)}</span>',
+                unsafe_allow_html=True,
+            )
+    with tb2:
+        if st.button("+ New Chat", icon=":material/add_comment:", width="stretch"):
+            if db_ready:
+                new_sess = create_chat_session(user_email, active_role, title="New Chat")
+                st.session_state["active_chat_session_by_role"][role_key] = new_sess["id"]
+            else:
+                st.session_state.setdefault("local_chat_messages_by_role", {})[role_key] = []
+            st.session_state.pop("last_guard_banner", None)
+            st.rerun()
+    with tb3:
+        show_sources = True
+        if latest_citations:
+            show_sources = st.toggle(
+                f"Sources ({len(latest_citations)})",
+                value=True,
+                key=f"show_sources_{active_role}",
+            )
+        else:
+            show_sources = False
+
+    # Active Chat Canvas: 68% Editorial Chat / 32% Sticky Sources Inspector
+    if show_sources and latest_citations:
+        chat_col, src_col = st.columns([0.68, 0.32], gap="large")
+    else:
+        _, chat_col, _ = st.columns([0.08, 0.84, 0.08])
+        src_col = None
+
+    with chat_col:
+        for idx, msg in enumerate(messages):
+            _render_saved_message(msg, idx)
+
+        if pending_prompt:
+            _stream_and_persist_turn(
+                raw_query=pending_prompt,
+                active_role=active_role,
+                user_email=user_email,
+                guard_mode=guard_mode,
+                db_ready=db_ready,
+                session_id=selected_id,
+                history=messages,
+            )
+            st.rerun()
+
+        user_prompt = st.chat_input(
+            f"Ask a follow-up or new question as {active_role}...",
+            key=f"synapse_chat_input_active_{active_role}",
+        )
+        st.markdown(
+            '<div class="tc-composer-trust">Protected by GuardLLM (Zero PII Stored) · RoleShield Active · Powered by Bloomfire Synapse AI</div>',
+            unsafe_allow_html=True,
+        )
+        if user_prompt and user_prompt.strip():
+            _stream_and_persist_turn(
+                raw_query=user_prompt.strip(),
+                active_role=active_role,
+                user_email=user_email,
+                guard_mode=guard_mode,
+                db_ready=db_ready,
+                session_id=selected_id,
+                history=messages,
+            )
+            st.rerun()
+
+    if src_col is not None and latest_citations:
+        with src_col:
+            _render_sources_rail(latest_citations)

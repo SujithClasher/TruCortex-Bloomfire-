@@ -1,0 +1,868 @@
+"""Groq AI Brain Adapter for Bloomfire Synapse AI + TruCortex.
+
+Supports low-latency Groq fast/primary inference, streaming answers, strict KB
+grounding, follow-up query rewriting, Impact Radar conflict diffs, and SchemaLens SQL.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from collections.abc import Iterator
+from typing import Any
+
+from services.supabase_client import get_secret
+
+# Provider model mappings
+GROQ_FAST_CANDIDATES = (
+    "llama-3.1-8b-instant",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+)
+GROQ_PRIMARY_CANDIDATES = (
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "llama-3.3-70b-versatile",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+)
+
+_RESOLVED_GROQ_MODELS: dict[str, str] = {}
+
+REFUSAL_MESSAGE = (
+    "No approved document in your access scope answers this question. "
+    "Please verify with the document owner."
+)
+KB_GATE_REFUSAL_MESSAGE = (
+    "No approved document in TransUnion CIBIL's knowledge base covers this question. "
+    "Please ask about approved CIBIL products (CIR, CV CMR), SOPs, policies, or schemas."
+)
+GREETING_RESPONSE = (
+    "Welcome to **TruCortex + Bloomfire** for TransUnion CIBIL. Here are 3 topics you can ask about:\n"
+    "- **Product & Sales:** *\"Which CV CMR pitch & rank scale is approved for today's lender call?\"*\n"
+    "- **Policies & Operations:** *\"What are the CIR v5.0 dispute resolution steps?\"*\n"
+    "- **Analytics & Data Maps:** Use **SchemaLens** to view `1:N` Join Checks and generate Safe SQL."
+)
+
+_GREETING_RE = re.compile(
+    r"^(?:hi|hello|hey|help|hi there|hello there|hey there|good morning|good afternoon|good evening|what can you do)[!.\s?]*$",
+    re.IGNORECASE,
+)
+
+_FOLLOWUP_RE = re.compile(
+    r"\b(?:it|its|that|this|they|them|those|these|slide|slides|page|above|previous|more|elaborate|what about|how about|which one|from it|of it|same)\b",
+    re.IGNORECASE,
+)
+
+_SLIDE_REF_RE = re.compile(r"\b(?:slide|page)\s+(\d+)\b", re.IGNORECASE)
+
+_STOPWORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "what", "which", "who", "whom",
+    "where", "when", "why", "how", "in", "on", "at", "to", "for", "of", "and",
+    "or", "with", "by", "from", "about", "me", "my", "our", "we", "you", "your",
+    "today", "todays", "show", "tell", "give", "please", "can", "could", "does",
+    "do", "did", "be", "been", "being", "as", "into", "this", "that", "these",
+    "won", "write", "make", "tell",
+}
+
+_LOCAL_QA_CACHE: dict[tuple[str, str, str, tuple[str, ...]], tuple[float, dict[str, Any]]] = {}
+_LOCAL_CACHE_TTL_SEC = 600
+_LOCAL_CACHE_MAX = 100
+
+
+def is_groq_configured() -> bool:
+    """Return True when a non-placeholder GROQ_API_KEY is available."""
+    key = get_secret("GROQ_API_KEY")
+    return bool(key) and "YOUR_GROQ_API_KEY" not in key
+
+
+def is_configured() -> bool:
+    """Return True when Groq API is configured."""
+    return is_groq_configured()
+
+
+def get_active_provider(explicit_provider: str | None = None) -> str:
+    """Return the active AI provider ('groq')."""
+    return "groq"
+
+
+def _get_groq_client():
+    from groq import Groq
+
+    key = get_secret("GROQ_API_KEY")
+    if not key or "YOUR_GROQ_API_KEY" in key:
+        raise RuntimeError(
+            "GROQ_API_KEY missing. Configure it in .streamlit/secrets.toml or Streamlit Cloud Secrets."
+        )
+    return Groq(api_key=key)
+
+
+def get_model_id(tier: str = "fast", provider: str | None = None) -> str:
+    """Resolve the best available Groq model ID for the requested tier."""
+    if tier in _RESOLVED_GROQ_MODELS:
+        return _RESOLVED_GROQ_MODELS[tier]
+    candidates = GROQ_PRIMARY_CANDIDATES if tier == "primary" else GROQ_FAST_CANDIDATES
+    try:
+        client = _get_groq_client()
+        available = {m.id for m in client.models.list().data}
+        for cand in candidates:
+            if cand in available:
+                _RESOLVED_GROQ_MODELS[tier] = cand
+                return cand
+    except Exception:
+        pass
+    return candidates[0]
+
+
+_resolve_model = get_model_id
+
+
+def _model_extra_kwargs(model_id: str) -> dict[str, Any]:
+    """Keep reasoning overhead minimal on gpt-oss models to respect tight token caps."""
+    if "gpt-oss" in model_id.lower():
+        return {"reasoning_effort": "low"}
+    return {}
+
+
+def _invoke_groq(
+    *,
+    tier: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+    max_tokens: int,
+    json_mode: bool,
+) -> tuple[str, int, str]:
+    client = _get_groq_client()
+    model_id = get_model_id(tier, provider="groq")
+    extra = _model_extra_kwargs(model_id)
+    if json_mode:
+        try:
+            resp = client.chat.completions.create(
+                model=model_id,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"},
+                **extra,
+            )
+        except Exception:
+            resp = client.chat.completions.create(
+                model=model_id,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                **extra,
+            )
+    else:
+        resp = client.chat.completions.create(
+            model=model_id,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **extra,
+        )
+    content = (resp.choices[0].message.content or "").strip()
+    tokens = int(getattr(getattr(resp, "usage", None), "total_tokens", 0) or 0)
+    return content, tokens, model_id
+
+
+def _call_with_fallback(
+    *,
+    tier: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+    max_tokens: int,
+    json_mode: bool = False,
+    provider: str | None = None,
+) -> tuple[str, int, str, str]:
+    """Execute completion on Groq."""
+    content, tokens, model_id = _invoke_groq(
+        tier=tier,
+        messages=messages,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        json_mode=json_mode,
+    )
+    return content, tokens, model_id, "Groq"
+
+
+def is_greeting_query(text: str) -> bool:
+    """Return True for simple greetings/help prompts that need 0 LLM tokens."""
+    return bool(_GREETING_RE.match((text or "").strip()))
+
+
+def extract_slide_or_page_ref(text: str) -> int | None:
+    """Extract an explicit slide/page number if the user asks for one (e.g., 'slide 7')."""
+    m = _SLIDE_REF_RE.search(text or "")
+    return int(m.group(1)) if m else None
+
+
+def format_chat_history(
+    messages: list[dict[str, Any]],
+    max_turns: int = 3,
+    max_chars: int = 250,
+) -> list[dict[str, str]]:
+    """Return rolling window of last max_turns (max 6 messages), trimmed to <= max_chars each."""
+    if not messages:
+        return []
+    window = messages[-(max_turns * 2) :]
+    formatted: list[dict[str, str]] = []
+    for msg in window:
+        sender = msg.get("sender") or msg.get("role") or "user"
+        if sender not in ("user", "assistant"):
+            sender = "user"
+        content = re.sub(r"\s+", " ", (msg.get("content") or "")).strip()[:max_chars]
+        if content:
+            formatted.append({"sender": sender, "content": content})
+    return formatted
+
+
+def needs_query_rewrite(query: str, history: list[dict[str, Any]]) -> bool:
+    """Only rewrite when history exists AND the new question is short or has follow-up refs."""
+    if not history:
+        return False
+    cleaned = (query or "").strip()
+    if not cleaned:
+        return False
+    if len(cleaned.split()) <= 7 or _FOLLOWUP_RE.search(cleaned):
+        return True
+    return False
+
+
+def _deterministic_followup_stitch(query: str, history: list[dict[str, str]]) -> str:
+    """Fallback topic stitcher if fast LLM rewrite fails or returns empty."""
+    recent_text = " ".join(m["content"] for m in history[-2:])
+    for topic in ("CV CMR Master Pitch", "CV CMR", "CIR v5.0", "Consumer Dispute", "SchemaLens"):
+        if topic.lower() in recent_text.lower() and topic.lower() not in query.lower():
+            return f"{topic} {query}".strip()
+    return f"{history[-2]['content'][:60]} {query}".strip() if len(history) >= 2 else query
+
+
+def rewrite_followup_query(
+    query: str,
+    history: list[dict[str, Any]],
+    provider: str | None = None,
+) -> tuple[str, int]:
+    """Rewrite a follow-up question into a standalone search query using fast tier."""
+    trimmed = format_chat_history(history, max_turns=3, max_chars=250)
+    if not needs_query_rewrite(query, trimmed):
+        return query.strip(), 0
+
+    history_lines = "\n".join(f"{m['sender'].title()}: {m['content']}" for m in trimmed)
+    model_id = get_model_id("fast")
+    cap = 120 if "gpt-oss" in model_id.lower() else 45
+
+    try:
+        rewritten, tokens_used, _, _ = _call_with_fallback(
+            tier="fast",
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Rewrite the follow-up into a concise standalone search query (<=12 words). Output ONLY the query.",
+                },
+                {
+                    "role": "user",
+                    "content": f"History:\n{history_lines}\nFollow-up: {query}",
+                },
+            ],
+            temperature=0.0,
+            max_tokens=cap,
+            json_mode=False,
+        )
+        rewritten = rewritten.strip().strip('"\'')
+        if rewritten and len(rewritten) >= 3:
+            return rewritten, tokens_used
+        return _deterministic_followup_stitch(query, trimmed), tokens_used
+    except Exception:
+        return _deterministic_followup_stitch(query, trimmed), 0
+
+
+def filter_relevant_chunks(
+    query: str,
+    chunks: list[dict[str, Any]],
+    min_similarity: float = 0.42,
+    semantic_pass_similarity: float = 0.52,
+    max_chunks: int = 3,
+) -> list[dict[str, Any]]:
+    """Zero-token Knowledge-Base relevance gate."""
+    if not chunks:
+        return []
+    q_tokens = [
+        t for t in re.findall(r"[a-z0-9]+", (query or "").lower())
+        if len(t) >= 2 and t not in _STOPWORDS
+    ]
+    relevant: list[dict[str, Any]] = []
+    for ch in chunks:
+        sim = float(ch.get("similarity", 0.0))
+        if sim < min_similarity:
+            continue
+        rrf = float(ch.get("rrf_score", 0.0))
+        content_lower = (ch.get("content") or "").lower()
+        has_fts = rrf > 0.0167
+        has_kw = any(t in content_lower for t in q_tokens) if q_tokens else False
+        if has_fts or has_kw or sim >= semantic_pass_similarity:
+            relevant.append(ch)
+    return relevant[:max_chunks]
+
+
+def _extract_json(raw_text: str) -> dict[str, Any]:
+    """Parse JSON safely from an LLM response, stripping markdown code fences if present."""
+    cleaned = raw_text.strip()
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
+    if fence_match:
+        cleaned = fence_match.group(1)
+    else:
+        brace_match = re.search(r"(\{.*\})", cleaned, re.DOTALL)
+        if brace_match:
+            cleaned = brace_match.group(1)
+    return json.loads(cleaned)
+
+
+def _create_json_completion(
+    prompt: str,
+    *,
+    tier: str = "primary",
+    temperature: float = 0.0,
+    max_tokens: int = 380,
+    provider: str | None = None,
+) -> tuple[dict[str, Any], int, str]:
+    """Call active provider with structured JSON mode + fallback; return (json, tokens, provider_used)."""
+    raw, tokens_used, _, provider_used = _call_with_fallback(
+        tier=tier,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=temperature,
+        max_tokens=max_tokens,
+        json_mode=True,
+        provider=provider,
+    )
+    return _extract_json(raw), tokens_used, provider_used
+
+
+def _keyword_overlap_ratio(query: str, chunks: list[dict[str, Any]]) -> float:
+    tokens = [
+        t for t in re.findall(r"[a-z0-9]+", (query or "").lower())
+        if len(t) >= 2 and t not in _STOPWORDS
+    ]
+    if not tokens:
+        return 0.0
+    combined = " ".join((c.get("content") or "").lower() for c in chunks[:3])
+    hits = sum(1 for t in tokens if t in combined)
+    return hits / len(tokens)
+
+
+def _compute_grounding_confidence(
+    query: str,
+    chunks: list[dict[str, Any]],
+    refused: bool,
+) -> str:
+    """Compute High / Medium / Low Grounding Confidence from similarity & keyword overlap."""
+    if refused or not chunks:
+        return "Low"
+    top_sim = max(float(c.get("similarity", 0.0)) for c in chunks)
+    kw_overlap = _keyword_overlap_ratio(query, chunks)
+    if top_sim >= 0.65 or (top_sim >= 0.55 and kw_overlap >= 0.40):
+        return "High"
+    if top_sim >= 0.48 or kw_overlap >= 0.25:
+        return "Medium"
+    return "Low"
+
+
+def _build_qa_messages(
+    query: str,
+    ordered_chunks: list[dict[str, Any]],
+    user_role: str,
+    chat_history: list[dict[str, str]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Build tight-budget Q&A messages (top 3 chunks, <=1100 chars each)."""
+    capped_chunks = ordered_chunks[:3]
+    context_blocks = []
+    for idx, ch in enumerate(capped_chunks, start=1):
+        snippet = (ch.get("content") or "")[:1100]
+        context_blocks.append(
+            f"[{idx}] {ch.get('doc_title')} ({ch.get('doc_version')}, {ch.get('doc_status')}, "
+            f"Ref {ch.get('page_or_slide')}, Owner {ch.get('owner_name')})\n{snippet}"
+        )
+
+    system_prompt = (
+        f"You are Synapse AI for TransUnion CIBIL ({user_role}). "
+        "Answer ONLY from sources [1]-[3] in 3-5 crisp bullets or 2-3 short sentences. "
+        "Cite [1], [2] after facts. Never add outside knowledge. "
+        f'Flag Outdated/Under Review sources. If unsupported, reply exactly: "{REFUSAL_MESSAGE}"'
+    )
+    history_block = ""
+    if chat_history:
+        history_block = (
+            "Recent Chat:\n"
+            + "\n".join(f"{m['sender'].title()}: {m['content']}" for m in chat_history)
+            + "\n\n"
+        )
+    user_prompt = f"{history_block}Q: {query}\n\nSources:\n" + "\n---\n".join(context_blocks)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    return capped_chunks, messages
+
+
+def finalize_qa_answer(
+    query: str,
+    raw_answer: str,
+    capped_chunks: list[dict[str, Any]],
+    *,
+    latency_ms: int = 0,
+    tokens_used: int = 0,
+    cached: bool = False,
+    model_id: str = "",
+    provider_used: str = "Groq",
+) -> dict[str, Any]:
+    """Normalize citations/typography and filter citations to ONLY actually cited sources."""
+    answer = (raw_answer or "").strip() or REFUSAL_MESSAGE
+    answer = re.sub(r"\[Source\s+(\d+)\]", r"[\1]", answer)
+    answer = re.sub(r"【(?:Source\s*)?(\d+)】", r"[\1]", answer)
+    answer = re.sub(r"[\u2010\u2011]", "-", answer)
+    answer = re.sub(r"[\u202f\u00a0]", " ", answer)
+
+    refused = "no approved document in your access scope answers this question" in answer.lower()
+    confidence = _compute_grounding_confidence(query, capped_chunks, refused)
+    top_sim = max((float(c.get("similarity", 0.0)) for c in capped_chunks), default=0.0)
+
+    if refused:
+        citations: list[dict[str, Any]] = []
+    else:
+        seen_indices: list[int] = []
+        for m in re.finditer(r"\[(\d+)\]", answer):
+            n = int(m.group(1))
+            if 1 <= n <= len(capped_chunks) and n not in seen_indices:
+                seen_indices.append(n)
+
+        if seen_indices:
+            remap = {old_idx: new_idx for new_idx, old_idx in enumerate(seen_indices, start=1)}
+            answer = re.sub(
+                r"\[(\d+)\]",
+                lambda m: f"[{remap[int(m.group(1))]}]" if int(m.group(1)) in remap else m.group(0),
+                answer,
+            )
+            selected = [(remap[old_idx], capped_chunks[old_idx - 1]) for old_idx in seen_indices]
+        else:
+            selected = []
+
+        citations = [
+            {
+                "source_num": src_num,
+                "document_id": ch.get("document_id"),
+                "doc_title": ch.get("doc_title"),
+                "doc_version": ch.get("doc_version"),
+                "doc_status": ch.get("doc_status"),
+                "owner_name": ch.get("owner_name"),
+                "page_or_slide": ch.get("page_or_slide"),
+                "section_tag": ch.get("section_tag"),
+                "similarity": round(float(ch.get("similarity", 0.0)), 3),
+                "rrf_score": round(float(ch.get("rrf_score", 0.0)), 5),
+                "content": ch.get("content"),
+            }
+            for src_num, ch in selected
+        ]
+
+    return {
+        "answer": answer,
+        "citations": citations,
+        "confidence": confidence,
+        "refused": refused,
+        "top_similarity": round(top_sim, 3),
+        "latency_ms": latency_ms,
+        "tokens_used": tokens_used,
+        "cached": cached,
+        "model": model_id,
+        "provider_used": provider_used,
+    }
+
+
+def _stream_groq(messages: list[dict[str, str]], meta_out: dict[str, Any]) -> Iterator[str]:
+    client = _get_groq_client()
+    model_id = get_model_id("fast", provider="groq")
+    extra = _model_extra_kwargs(model_id)
+    meta_out["model"] = model_id
+    try:
+        stream = client.chat.completions.create(
+            model=model_id,
+            messages=messages,
+            temperature=0.05,
+            max_tokens=300,
+            stream=True,
+            stream_options={"include_usage": True},
+            **extra,
+        )
+    except Exception:
+        stream = client.chat.completions.create(
+            model=model_id,
+            messages=messages,
+            temperature=0.05,
+            max_tokens=300,
+            stream=True,
+            **extra,
+        )
+    for event in stream:
+        usage = getattr(event, "usage", None)
+        if usage and getattr(usage, "total_tokens", None):
+            meta_out["tokens_used"] = int(usage.total_tokens)
+        choices = getattr(event, "choices", None) or []
+        if choices:
+            delta = getattr(choices[0], "delta", None)
+            text = getattr(delta, "content", None) if delta else None
+            if text:
+                yield text
+
+
+def stream_answer(
+    query: str,
+    chunks: list[dict[str, Any]],
+    history: list[dict[str, Any]] | None = None,
+    provider: str | None = None,
+    user_role: str = "Product",
+    meta_out: dict[str, Any] | None = None,
+    use_cache: bool = True,
+) -> Iterator[str]:
+    """Stream grounded Q&A tokens in real time from Groq."""
+    t0 = time.perf_counter()
+    meta = meta_out if meta_out is not None else {}
+
+    if not chunks:
+        meta.update(
+            {
+                "ordered_chunks": [],
+                "tokens_used": 0,
+                "cached": False,
+                "model": get_model_id("fast"),
+                "provider_used": "Groq",
+                "latency_ms": 0,
+            }
+        )
+        yield REFUSAL_MESSAGE
+        return
+
+    status_priority = {"Approved": 0, "Under Review": 1, "Outdated": 2}
+    ordered_chunks = sorted(
+        chunks,
+        key=lambda c: status_priority.get(str(c.get("doc_status", "Approved")), 1),
+    )[:3]
+    trimmed_history = format_chat_history(history or [], max_turns=3, max_chars=250)
+    history_sig = "|".join(f"{m['sender']}:{m['content'][:60]}" for m in trimmed_history)
+    norm_q = re.sub(r"\s+", " ", (query or "").strip().lower())
+    chunk_ids = tuple(str(c.get("chunk_id") or c.get("id") or i) for i, c in enumerate(ordered_chunks))
+    cache_key = (norm_q, user_role, "groq", chunk_ids + (history_sig,))
+
+    meta["ordered_chunks"] = ordered_chunks
+
+    if use_cache:
+        now = time.time()
+        entry = _LOCAL_QA_CACHE.get(cache_key)
+        if entry and (now - entry[0]) < _LOCAL_CACHE_TTL_SEC:
+            cached_res = dict(entry[1])
+            meta.update(
+                {
+                    "tokens_used": 0,
+                    "cached": True,
+                    "model": cached_res.get("model", ""),
+                    "provider_used": cached_res.get("provider_used", "Groq"),
+                    "latency_ms": 1,
+                    "cached_result": cached_res,
+                }
+            )
+            # Emit smoothly in small word bursts for visual consistency
+            words = (cached_res.get("answer") or "").split(" ")
+            for i in range(0, len(words), 4):
+                piece = " ".join(words[i : i + 4])
+                if i + 4 < len(words):
+                    piece += " "
+                yield piece
+            return
+
+    capped_chunks, messages = _build_qa_messages(
+        query, ordered_chunks, user_role, chat_history=trimmed_history
+    )
+    meta["ordered_chunks"] = capped_chunks
+
+    collected: list[str] = []
+    meta["provider_used"] = "Groq"
+    meta["cached"] = False
+
+    for tok in _stream_groq(messages, meta):
+        collected.append(tok)
+        yield tok
+
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    full_raw = "".join(collected)
+    if not meta.get("tokens_used"):
+        prompt_chars = sum(len(m["content"]) for m in messages)
+        meta["tokens_used"] = max(1, (prompt_chars + len(full_raw)) // 4)
+    meta["latency_ms"] = latency_ms
+
+    finalized = finalize_qa_answer(
+        query,
+        full_raw,
+        capped_chunks,
+        latency_ms=latency_ms,
+        tokens_used=int(meta["tokens_used"]),
+        cached=False,
+        model_id=str(meta.get("model", "")),
+        provider_used=str(meta["provider_used"]),
+    )
+    meta["finalized_result"] = finalized
+
+    if use_cache:
+        if len(_LOCAL_QA_CACHE) >= _LOCAL_CACHE_MAX:
+            oldest_key = min(_LOCAL_QA_CACHE, key=lambda k: _LOCAL_QA_CACHE[k][0])
+            _LOCAL_QA_CACHE.pop(oldest_key, None)
+        _LOCAL_QA_CACHE[cache_key] = (time.time(), dict(finalized))
+
+
+def _execute_qa_completion(
+    query: str,
+    ordered_chunks: list[dict[str, Any]],
+    user_role: str,
+    chat_history: list[dict[str, str]] | None = None,
+    provider: str | None = None,
+) -> dict[str, Any]:
+    """Run the tight-budget fast-tier Q&A completion with automatic provider fallback."""
+    t0 = time.perf_counter()
+    capped_chunks, messages = _build_qa_messages(
+        query, ordered_chunks, user_role, chat_history=chat_history
+    )
+
+    answer, tokens_used, model_id, provider_used = _call_with_fallback(
+        tier="fast",
+        messages=messages,
+        temperature=0.05,
+        max_tokens=300,
+        json_mode=False,
+        provider=provider,
+    )
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    return finalize_qa_answer(
+        query,
+        answer,
+        capped_chunks,
+        latency_ms=latency_ms,
+        tokens_used=tokens_used,
+        cached=False,
+        model_id=model_id,
+        provider_used=provider_used,
+    )
+
+
+try:
+    import streamlit as st
+
+    @st.cache_data(ttl=600, max_entries=100, show_spinner=False)
+    def _cached_qa_st(
+        normalized_query: str,
+        active_role: str,
+        active_provider: str,
+        chunk_ids: tuple[str, ...],
+        history_sig: str,
+        chunks_json: str,
+        history_json: str,
+    ) -> dict[str, Any]:
+        chunks = json.loads(chunks_json)
+        hist = json.loads(history_json)
+        return _execute_qa_completion(
+            normalized_query,
+            chunks,
+            active_role,
+            chat_history=hist,
+            provider=active_provider,
+        )
+
+except Exception:
+    _cached_qa_st = None  # type: ignore[assignment]
+
+
+def clear_qa_cache() -> None:
+    """Clear both Streamlit and local fallback Q&A caches."""
+    _LOCAL_QA_CACHE.clear()
+    if _cached_qa_st is not None:
+        try:
+            _cached_qa_st.clear()
+        except Exception:
+            pass
+
+
+def answer_with_citations(
+    query: str,
+    chunks: list[dict[str, Any]],
+    user_role: str,
+    chat_history: list[dict[str, Any]] | None = None,
+    use_cache: bool = True,
+    provider: str | None = None,
+) -> dict[str, Any]:
+    """Generate a concise, grounded, cited answer using Groq with local caching."""
+    if not chunks:
+        return {
+            "answer": REFUSAL_MESSAGE,
+            "citations": [],
+            "confidence": "Low",
+            "refused": True,
+            "top_similarity": 0.0,
+            "latency_ms": 0,
+            "tokens_used": 0,
+            "cached": False,
+            "model": get_model_id("fast"),
+            "provider_used": "Groq",
+        }
+
+    status_priority = {"Approved": 0, "Under Review": 1, "Outdated": 2}
+    ordered_chunks = sorted(
+        chunks,
+        key=lambda c: status_priority.get(str(c.get("doc_status", "Approved")), 1),
+    )[:3]
+
+    trimmed_history = format_chat_history(chat_history or [], max_turns=3, max_chars=250)
+    history_sig = "|".join(f"{m['sender']}:{m['content'][:60]}" for m in trimmed_history)
+    norm_q = re.sub(r"\s+", " ", (query or "").strip().lower())
+    chunk_ids = tuple(str(c.get("chunk_id") or c.get("id") or i) for i, c in enumerate(ordered_chunks))
+    cache_key = (norm_q, user_role, "groq", chunk_ids + (history_sig,))
+
+    if use_cache:
+        now = time.time()
+        entry = _LOCAL_QA_CACHE.get(cache_key)
+        if entry and (now - entry[0]) < _LOCAL_CACHE_TTL_SEC:
+            cached_res = dict(entry[1])
+            cached_res["cached"] = True
+            cached_res["tokens_used"] = 0
+            cached_res["latency_ms"] = 1
+            return cached_res
+
+    result = _execute_qa_completion(
+        query,
+        ordered_chunks,
+        user_role,
+        chat_history=trimmed_history,
+        provider="groq",
+    )
+
+    if use_cache:
+        if len(_LOCAL_QA_CACHE) >= _LOCAL_CACHE_MAX:
+            oldest_key = min(_LOCAL_QA_CACHE, key=lambda k: _LOCAL_QA_CACHE[k][0])
+            _LOCAL_QA_CACHE.pop(oldest_key, None)
+        _LOCAL_QA_CACHE[cache_key] = (time.time(), dict(result))
+
+    return result
+
+
+def detect_conflicts(
+    new_doc_title: str,
+    new_text: str,
+    existing_doc_title: str,
+    existing_text: str,
+    affected_team: str,
+    provider: str | None = None,
+) -> dict[str, Any] | None:
+    """Compare an updated spec against a linked document using primary reasoning tier."""
+    prompt = (
+        "Compare UPDATED SPEC vs EXISTING DOC for TransUnion CIBIL. "
+        "Flag ONLY real rule clashes, deprecated codes/SLAs, or outdated deck claims. "
+        'Return JSON: {"has_conflict":bool,"severity":"Rule Clash"|"Review Needed"|"Outdated Slide",'
+        '"old_excerpt":"<=180 chars","new_excerpt":"<=180 chars",'
+        '"why_it_clashes":"1 short sentence","recommended_action":"1 short action"}.\n\n'
+        f"Team: {affected_team}\n"
+        f"UPDATED ({new_doc_title}):\n{new_text[:1100]}\n\n"
+        f"EXISTING ({existing_doc_title}):\n{existing_text[:1100]}"
+    )
+
+    try:
+        parsed, tokens_used, provider_used = _create_json_completion(
+            prompt, tier="primary", temperature=0.0, max_tokens=320, provider=provider
+        )
+    except Exception:
+        return None
+
+    if not parsed.get("has_conflict"):
+        return None
+
+    severity = parsed.get("severity", "Review Needed")
+    if severity not in ("Rule Clash", "Review Needed", "Outdated Slide"):
+        severity = "Review Needed"
+
+    why = str(parsed.get("why_it_clashes", "")).strip()
+    action = str(parsed.get("recommended_action", "")).strip()
+    summary = f"{why} Recommended action: {action}".strip() if action else why
+
+    return {
+        "severity": severity,
+        "old_excerpt": str(parsed.get("old_excerpt", ""))[:260],
+        "new_excerpt": str(parsed.get("new_excerpt", ""))[:260],
+        "why_it_clashes": why[:300],
+        "recommended_action": action[:220],
+        "ai_summary": summary[:450],
+        "tokens_used": tokens_used,
+        "provider_used": provider_used,
+    }
+
+
+def generate_safe_sql(
+    question: str,
+    metadata_json: dict[str, Any],
+    business_rules: list[str],
+    validation_feedback: list[str] | None = None,
+    provider: str | None = None,
+) -> dict[str, Any]:
+    """Generate Safe SQL grounded strictly in Data Dictionary using primary reasoning tier."""
+    feedback_block = ""
+    if validation_feedback:
+        feedback_block = "\nFIX ERRORS:\n" + "\n".join(f"- {err}" for err in validation_feedback)
+
+    rules_text = "\n".join(f"- {r[:300]}" for r in business_rules[:3])
+    prompt = (
+        "SchemaLens for CIBIL (zero live DB/PII). Write Spark SQL using ONLY metadata tables/columns. "
+        "Pre-aggregate 1:N/N:M child tables in a CTE (WITH ... GROUP BY ...) before joining parent tables. "
+        'Return JSON: {"sql":"...","explanation":"<=2 sentences","join_warnings_addressed":["..."],"matches_bloomfire_rules":true}.\n\n'
+        f"Metadata:\n{json.dumps(metadata_json, separators=(',', ':'))[:3200]}\n"
+        f"Rules:\n{rules_text}"
+        f"{feedback_block}\n"
+        f"Question: {question}"
+    )
+
+    parsed, tokens_used, provider_used = _create_json_completion(
+        prompt, tier="primary", temperature=0.0, max_tokens=380, provider=provider
+    )
+    return {
+        "sql": str(parsed.get("sql", "")).strip(),
+        "explanation": str(parsed.get("explanation", "")).strip(),
+        "join_warnings_addressed": list(parsed.get("join_warnings_addressed", [])),
+        "matches_bloomfire_rules": bool(parsed.get("matches_bloomfire_rules", True)),
+        "tokens_used": tokens_used,
+        "provider_used": provider_used,
+    }
+
+
+def audit_legacy_sql(
+    sql_text: str,
+    metadata_json: dict[str, Any],
+    business_rules: list[str],
+    provider: str | None = None,
+) -> dict[str, Any]:
+    """Audit a legacy SQL script using the fast tier with compact prompt & token cap."""
+    rules_text = "\n".join(f"- {r[:300]}" for r in business_rules[:3])
+    prompt = (
+        "Audit LEGACY SQL against Data Dictionary & CIBIL rules (unknown/deprecated cols, un-aggregated 1:N joins, PII, rule clashes). "
+        'Return JSON: {"status":"PASS"|"WARNINGS"|"FAILED","summary":"1 sentence",'
+        '"unknown_or_deprecated":["..."],"join_risks":["..."],"rule_violations":["..."],"recommended_sql":"..."}.\n\n'
+        f"Metadata:\n{json.dumps(metadata_json, separators=(',', ':'))[:2800]}\n"
+        f"Rules:\n{rules_text}\n"
+        f"SQL:\n{sql_text[:1500]}"
+    )
+
+    parsed, tokens_used, provider_used = _create_json_completion(
+        prompt, tier="fast", temperature=0.0, max_tokens=500, provider=provider
+    )
+    return {
+        "status": str(parsed.get("status", "WARNINGS")),
+        "summary": str(parsed.get("summary", "")),
+        "unknown_or_deprecated": list(parsed.get("unknown_or_deprecated", [])),
+        "join_risks": list(parsed.get("join_risks", [])),
+        "rule_violations": list(parsed.get("rule_violations", [])),
+        "recommended_sql": str(parsed.get("recommended_sql", "")).strip(),
+        "tokens_used": tokens_used,
+        "provider_used": provider_used,
+    }

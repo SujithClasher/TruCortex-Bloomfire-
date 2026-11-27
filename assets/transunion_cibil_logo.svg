@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 270 48" width="270" height="48" role="img" aria-label="TransUnion CIBIL">
+  <rect x="0" y="6" width="5" height="36" rx="2.5" fill="#00A6CA"/>
+  <rect x="0" y="32" width="5" height="10" rx="2" fill="#FCD800"/>
+  <text x="14" y="25" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="18" font-weight="700" letter-spacing="-0.4" fill="#00A6CA">TransUnion</text>
+  <rect x="14" y="30" width="56" height="3" rx="1.5" fill="#FCD800"/>
+  <text x="120" y="25" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="19" font-weight="800" letter-spacing="0.8" fill="#063B5C">CIBIL</text>
+  <text x="14" y="42" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="9.5" font-weight="600" letter-spacing="0.9" fill="#64748B">ENTERPRISE KNOWLEDGE</text>
+</svg>
