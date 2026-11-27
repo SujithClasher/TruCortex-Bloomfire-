@@ -585,6 +585,60 @@ div.stButton > button:hover {
     color: #64748B;
     margin-top: 6px;
 }
+
+/* Compact AI Usage Bar (live streaming + saved answer footer) */
+.tc-ai-usage-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 6px;
+    padding: 4px 10px;
+    background: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    color: #475569;
+}
+.tc-ai-usage-label {
+    font-weight: 600;
+    color: #063B5C;
+}
+.tc-ai-usage-track {
+    width: 88px;
+    height: 6px;
+    background: #E2E8F0;
+    border-radius: 999px;
+    overflow: hidden;
+    flex-shrink: 0;
+}
+.tc-ai-usage-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #00A6CA 0%, #063B5C 100%);
+    transition: width 0.25s ease;
+}
+.tc-ai-usage-fill.tc-usage-low {
+    background: linear-gradient(90deg, #10B981 0%, #00A6CA 100%);
+}
+.tc-ai-usage-fill.tc-usage-high {
+    background: linear-gradient(90deg, #F59E0B 0%, #D97706 100%);
+}
+@keyframes tcUsageSlide {
+    0% { transform: translateX(-60%); }
+    100% { transform: translateX(160%); }
+}
+.tc-ai-usage-fill-live {
+    width: 45%;
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #00A6CA 0%, #063B5C 100%);
+    animation: tcUsageSlide 1.15s ease-in-out infinite;
+}
+.tc-ai-usage-meta {
+    color: #475569;
+    font-variant-numeric: tabular-nums;
+}
 </style>
 """
 

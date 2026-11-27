@@ -200,6 +200,51 @@ def _persist_turn(
     return None
 
 
+_TURN_TOKEN_BUDGET = 1500
+
+
+def _render_ai_usage_bar_html(
+    tokens_used: int = 0,
+    *,
+    budget: int = _TURN_TOKEN_BUDGET,
+    streaming: bool = False,
+    is_guide: bool = False,
+    model_hint: str = "",
+) -> str:
+    """Build a compact inline AI Usage pill with a mini progress bar."""
+    if streaming:
+        hint = f" · {html.escape(model_hint)}" if model_hint else ""
+        return (
+            '<div class="tc-ai-usage-wrap">'
+            '<span class="tc-ai-usage-label">AI Usage</span>'
+            '<div class="tc-ai-usage-track"><div class="tc-ai-usage-fill-live"></div></div>'
+            f'<span class="tc-ai-usage-meta">Streaming{hint} · 300 out cap</span>'
+            "</div>"
+        )
+
+    tok = max(0, int(tokens_used or 0))
+    if tok == 0:
+        tag = "Guide · 0 tok" if is_guide else "Cached · 0% used"
+        return (
+            '<div class="tc-ai-usage-wrap">'
+            '<span class="tc-ai-usage-label">AI Usage</span>'
+            '<div class="tc-ai-usage-track"><div class="tc-ai-usage-fill tc-usage-low" style="width:0%;"></div></div>'
+            f'<span class="tc-ai-usage-meta" style="color:#047857; font-weight:600;">0 / {budget:,} tok ({tag})</span>'
+            "</div>"
+        )
+
+    raw_pct = min(100, round((tok / max(1, budget)) * 100))
+    bar_w = max(5, raw_pct)
+    cls = "tc-usage-low" if raw_pct < 45 else ("tc-usage-high" if raw_pct >= 80 else "")
+    return (
+        '<div class="tc-ai-usage-wrap">'
+        '<span class="tc-ai-usage-label">AI Usage</span>'
+        f'<div class="tc-ai-usage-track"><div class="tc-ai-usage-fill {cls}" style="width:{bar_w}%;"></div></div>'
+        f'<span class="tc-ai-usage-meta">{tok:,} / {budget:,} tok ({raw_pct}%)</span>'
+        "</div>"
+    )
+
+
 def _stylize_inline_citations(md_text: str) -> str:
     """Normalize nested bullets and turn [1], [2] markers into soft teal citation chips."""
     text = (md_text or "").replace("\r\n", "\n")
@@ -287,14 +332,12 @@ def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
         if conf == "Guide"
         else ("Owner Approved" if all_approved else "Includes Docs Under Review")
     )
-    tok_label = "Cached · 0 tokens" if tok == 0 else f"{tok} tokens"
     footer_parts = [approval_label]
     if conf != "Guide":
         footer_parts.append(f"Confidence: {conf}")
         footer_parts.append(provider_used)
     if lat_s > 0:
         footer_parts.append(f"{lat_s:.1f}s")
-    footer_parts.append(tok_label)
     footer_text = " · ".join(footer_parts)
 
     styled_md = _stylize_inline_citations(content)
@@ -315,8 +358,12 @@ def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
 
         foot_l, foot_r = st.columns([5, 1])
         with foot_l:
+            usage_bar = _render_ai_usage_bar_html(
+                tok,
+                is_guide=(conf == "Guide"),
+            )
             st.markdown(
-                f'<div class="tc-assistant-footer"><span>{html.escape(footer_text)}</span></div>',
+                f'<div class="tc-assistant-footer"><span>{html.escape(footer_text)}</span>{usage_bar}</div>',
                 unsafe_allow_html=True,
             )
         with foot_r:
@@ -515,6 +562,14 @@ def _stream_and_persist_turn(
             """,
             unsafe_allow_html=True,
         )
+        live_usage_slot = st.empty()
+        live_usage_slot.markdown(
+            _render_ai_usage_bar_html(
+                streaming=True,
+                model_hint=ai_client.get_model_id("fast"),
+            ),
+            unsafe_allow_html=True,
+        )
         raw_streamed = st.write_stream(
             ai_client.stream_answer(
                 search_query,
@@ -523,6 +578,11 @@ def _stream_and_persist_turn(
                 user_role=active_role,
                 meta_out=stream_meta,
             )
+        )
+        stream_tokens_done = rewrite_tokens + int(stream_meta.get("tokens_used", 0))
+        live_usage_slot.markdown(
+            _render_ai_usage_bar_html(stream_tokens_done, streaming=False),
+            unsafe_allow_html=True,
         )
 
     finalized = (
