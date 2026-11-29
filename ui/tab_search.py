@@ -57,55 +57,98 @@ def _tu_badge_html(size_px: int = 28) -> str:
 
 
 def _scroll_chat_to_bottom(nonce: str | int, *, watch_stream: bool = False) -> None:
-    """Smoothly scroll the chat viewport to the latest message and optionally follow live streaming."""
+    """Smoothly scroll the chat viewport to the latest message and follow live token streaming."""
     safe_nonce = re.sub(r"[^A-Za-z0-9_-]", "", str(nonce)) or "scroll"
     watch_js = "true" if watch_stream else "false"
     html_payload = f"""
-        <!-- tc-scroll:{safe_nonce} -->
+        <div id="tc-scroll-exec-{safe_nonce}" style="display:none;height:0;margin:0;padding:0;"></div>
         <script>
         (function() {{
             try {{
-                var doc = window.parent.document;
-                var scroller = doc.querySelector('[data-testid="stMain"]')
-                    || doc.querySelector('section.main')
-                    || doc.scrollingElement;
-                function scrollBottom(instant) {{
-                    var anchor = doc.getElementById('tc-chat-bottom-anchor');
-                    if (anchor) {{
-                        anchor.scrollIntoView({{ behavior: instant ? 'auto' : 'smooth', block: 'end' }});
+                if (typeof window.__tcAutoScrollCleanup === 'function') {{
+                    try {{ window.__tcAutoScrollCleanup(); }} catch (_) {{}}
+                    window.__tcAutoScrollCleanup = null;
+                }}
+                function findScroller(startEl) {{
+                    var el = startEl ? startEl.parentElement : null;
+                    while (el && el !== document.body && el !== document.documentElement) {{
+                        var style = window.getComputedStyle(el);
+                        var ov = (style.overflowY || '').toLowerCase();
+                        if ((ov === 'auto' || ov === 'scroll') && el.scrollHeight > el.clientHeight + 8) {{
+                            return el;
+                        }}
+                        el = el.parentElement;
+                    }}
+                    return document.querySelector('[data-testid="stMain"]')
+                        || document.querySelector('section.main')
+                        || document.scrollingElement
+                        || document.documentElement;
+                }}
+                function scrollBottom(smooth) {{
+                    var anchor = document.getElementById('tc-chat-bottom-anchor');
+                    var scroller = findScroller(anchor);
+                    if (anchor && typeof anchor.scrollIntoView === 'function') {{
+                        anchor.scrollIntoView({{ behavior: smooth ? 'smooth' : 'auto', block: 'end' }});
                     }} else if (scroller) {{
-                        scroller.scrollTo({{ top: scroller.scrollHeight, behavior: instant ? 'auto' : 'smooth' }});
+                        scroller.scrollTo({{ top: scroller.scrollHeight, behavior: smooth ? 'smooth' : 'auto' }});
                     }}
                 }}
-                requestAnimationFrame(function() {{ scrollBottom(false); }});
-                setTimeout(function() {{ scrollBottom(false); }}, 120);
+                requestAnimationFrame(function() {{ scrollBottom(true); }});
+                setTimeout(function() {{ scrollBottom(true); }}, 120);
 
                 if ({watch_js}) {{
-                    var userScrolledUp = false;
-                    var onScroll = function() {{
-                        if (!scroller) return;
-                        var dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-                        userScrolledUp = dist > 140;
+                    var userPaused = false;
+                    var onWheel = function(ev) {{ if (ev.deltaY < -4) userPaused = true; }};
+                    var onKey = function(ev) {{
+                        if (ev.key === 'PageUp' || ev.key === 'ArrowUp' || ev.key === 'Home') userPaused = true;
                     }};
-                    if (scroller) scroller.addEventListener('scroll', onScroll, {{ passive: true }});
-                    var target = doc.querySelector('[data-testid="stMainBlockContainer"]') || doc.body;
+                    var touchStartY = null;
+                    var onTouchStart = function(ev) {{
+                        if (ev.touches && ev.touches.length) touchStartY = ev.touches[0].clientY;
+                    }};
+                    var onTouchMove = function(ev) {{
+                        if (touchStartY !== null && ev.touches && ev.touches.length) {{
+                            if (ev.touches[0].clientY - touchStartY > 18) userPaused = true;
+                        }}
+                    }};
+                    window.addEventListener('wheel', onWheel, {{ passive: true }});
+                    window.addEventListener('keydown', onKey, {{ passive: true }});
+                    window.addEventListener('touchstart', onTouchStart, {{ passive: true }});
+                    window.addEventListener('touchmove', onTouchMove, {{ passive: true }});
+
+                    var anchor = document.getElementById('tc-chat-bottom-anchor');
+                    var watchRoot = (anchor && anchor.parentElement)
+                        || document.querySelector('[data-testid="stMainBlockContainer"]')
+                        || document.body;
+                    var rafPending = false;
                     var obs = new MutationObserver(function() {{
-                        if (!userScrolledUp) scrollBottom(true);
+                        if (userPaused || rafPending) return;
+                        rafPending = true;
+                        requestAnimationFrame(function() {{
+                            rafPending = false;
+                            if (!userPaused) scrollBottom(false);
+                        }});
                     }});
-                    obs.observe(target, {{ childList: true, subtree: true, characterData: true }});
-                    setTimeout(function() {{
+                    obs.observe(watchRoot, {{ childList: true, subtree: true, characterData: true }});
+
+                    var cleanup = function() {{
                         obs.disconnect();
-                        if (scroller) scroller.removeEventListener('scroll', onScroll);
-                    }}, 18000);
+                        window.removeEventListener('wheel', onWheel);
+                        window.removeEventListener('keydown', onKey);
+                        window.removeEventListener('touchstart', onTouchStart);
+                        window.removeEventListener('touchmove', onTouchMove);
+                    }};
+                    window.__tcAutoScrollCleanup = cleanup;
+                    setTimeout(cleanup, 25000);
                 }}
             }} catch (e) {{}}
         }})();
         </script>
-        """
-    if hasattr(st, "iframe"):
-        st.iframe(html_payload, height=1)
-    else:
-        components.html(html_payload, height=0)
+    """
+    try:
+        st.html(html_payload, unsafe_allow_javascript=True)
+    except TypeError:
+        components.html(html_payload.replace("document.", "window.parent.document."), height=0)
 
 _DEFAULT_FINANCE_STARTERS = [
     (
@@ -1068,6 +1111,8 @@ def _stream_and_persist_turn(
                 """,
                 unsafe_allow_html=True,
             )
+            with scroll_slot:
+                _scroll_chat_to_bottom(f"guard_{int(time.perf_counter() * 1000)}", watch_stream=False)
             return
 
         # Step 2: Conditional rewrite + RoleShield + Hybrid pgvector Retrieval
@@ -1132,6 +1177,8 @@ def _stream_and_persist_turn(
                 """,
                 unsafe_allow_html=True,
             )
+            with scroll_slot:
+                _scroll_chat_to_bottom(f"guard_{int(time.perf_counter() * 1000)}", watch_stream=False)
             return
 
         is_cmp_query = ai_client.is_version_comparison_query(
@@ -1200,6 +1247,8 @@ def _stream_and_persist_turn(
                 """,
                 unsafe_allow_html=True,
             )
+            with scroll_slot:
+                _scroll_chat_to_bottom(f"guard_{int(time.perf_counter() * 1000)}", watch_stream=False)
             return
 
         if not ai_client.is_configured():
