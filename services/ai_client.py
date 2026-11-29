@@ -51,15 +51,14 @@ REFUSAL_MESSAGE = (
     "Please verify with the document owner."
 )
 OFF_TOPIC_REFUSAL_MESSAGE = (
-    "I'm scoped to TransUnion CIBIL knowledge, credit bureaus, banking, RBI guidelines, and analytics. "
-    "Try asking about CV CMR, CIR v5.0, MFI Score, or credit risk metrics."
+    "I'm scoped to your uploaded Knowledge Base documents as well as financial, credit bureau, "
+    "banking, RBI guidelines, and analytics questions."
 )
 KB_GATE_REFUSAL_MESSAGE = OFF_TOPIC_REFUSAL_MESSAGE
 GREETING_RESPONSE = (
-    "Welcome to **TruCortex + Bloomfire** for TransUnion CIBIL. Here are 3 topics you can ask about:\n"
-    "- **Product & Sales:** *\"Which CV CMR pitch & rank scale is approved for today's lender call?\"*\n"
-    "- **Policies & Operations:** *\"What are the CIR v5.0 dispute resolution steps?\"*\n"
-    "- **Financial & Bureau Intelligence:** *\"What is MFI Score?\"* or *\"Explain DPD and NPA in credit reports.\"*"
+    "Welcome to **TruCortex + Bloomfire**. Upload your documents in **Governance & Audit** or ask a question right here:\n"
+    "- **Internal Knowledge Base:** Ask about any policy, product deck, or specification you uploaded.\n"
+    "- **Financial & Bureau Intelligence:** Ask general questions like *\"What is MFI Score?\"* or *\"Compare SHG vs JLG in MFI lending.\"*"
 )
 
 _GREETING_RE = re.compile(
@@ -446,10 +445,11 @@ def needs_query_rewrite(query: str, history: list[dict[str, Any]]) -> bool:
 
 def _deterministic_followup_stitch(query: str, history: list[dict[str, str]]) -> str:
     """Fallback topic stitcher if fast LLM rewrite fails or returns empty."""
-    recent_text = " ".join(m["content"] for m in history[-2:])
-    for topic in ("CV CMR Master Pitch", "CV CMR", "CIR v5.0", "Consumer Dispute", "SchemaLens"):
-        if topic.lower() in recent_text.lower() and topic.lower() not in query.lower():
-            return f"{topic} {query}".strip()
+    recent_text = " ".join(m["content"] for m in history[-2:]).lower()
+    for meta in _lookup_doc_meta_map().values():
+        title = str(meta.get("title") or "").strip()
+        if title and title.lower() in recent_text and title.lower() not in query.lower():
+            return f"{title} {query}".strip()
     return f"{history[-2]['content'][:60]} {query}".strip() if len(history) >= 2 else query
 
 

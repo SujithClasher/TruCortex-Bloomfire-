@@ -349,7 +349,47 @@ MIME_TYPES: dict[str, str] = {
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "txt": "text/plain; charset=utf-8",
+    "md": "text/markdown; charset=utf-8",
+    "csv": "text/csv; charset=utf-8",
 }
+
+
+def inspect_text_blocks(text_bytes: io.BytesIO, active_role: str) -> list[dict[str, Any]]:
+    """Inspect TXT/MD/CSV sections in memory with RoleShield gating per block/section."""
+    text_bytes.seek(0)
+    raw = text_bytes.read().decode("utf-8", errors="ignore")
+    blocks: list[dict[str, Any]] = []
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", raw) if p.strip()]
+    current_tag = "GENERAL"
+    for idx, para in enumerate(paragraphs, start=1):
+        detected = detect_section_tag(para)
+        if detected != "GENERAL":
+            current_tag = detected
+        elif para.startswith("#"):
+            current_tag = "GENERAL"
+        tag = detected if detected != "GENERAL" else current_tag
+        allowed = is_role_allowed(tag, active_role)
+        blocks.append(
+            {
+                "section_num": idx,
+                "section_tag": tag,
+                "allowed": allowed,
+                "allowed_roles": allowed_roles_for_tag(tag),
+                "text": para if allowed else "",
+            }
+        )
+    return blocks
+
+
+def build_role_safe_text(text_bytes: io.BytesIO, active_role: str) -> tuple[io.BytesIO, list[int]]:
+    """Strip restricted paragraphs/sections from TXT/MD/CSV in io.BytesIO."""
+    blocks = inspect_text_blocks(text_bytes, active_role)
+    hidden = [b["section_num"] for b in blocks if not b["allowed"]]
+    kept = [b["text"] for b in blocks if b["allowed"]]
+    out = io.BytesIO("\n\n".join(kept).encode("utf-8"))
+    out.seek(0)
+    return out, hidden
 
 
 def build_role_safe_docx(docx_bytes: io.BytesIO, active_role: str) -> tuple[io.BytesIO, list[str]]:
@@ -431,6 +471,9 @@ def build_role_safe_file(
         return safe_io, hidden, mime
     if ext == "docx":
         safe_io, hidden = build_role_safe_docx(raw_bytes, active_role)
+        return safe_io, hidden, mime
+    if ext in ("txt", "md", "csv"):
+        safe_io, hidden = build_role_safe_text(raw_bytes, active_role)
         return safe_io, hidden, mime
 
     raw_bytes.seek(0)

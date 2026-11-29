@@ -8,6 +8,7 @@ from __future__ import annotations
 import gc
 import io
 import mimetypes
+import re
 import uuid
 from typing import Any
 
@@ -331,7 +332,7 @@ def ingest_document_bytes(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Upload file bytes to Supabase Storage, extract & chunk, embed in batches of 25, and persist."""
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "pdf"
-    safe_name = filename.replace(" ", "_")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename).strip("_") or f"document.{ext}"
     storage_path = f"knowledge/{uuid.uuid4().hex[:8]}_{safe_name}"
     content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
 

@@ -250,6 +250,35 @@ def insert_document(doc_record: dict[str, Any]) -> dict[str, Any]:
     return res.data[0]
 
 
+def delete_document(doc_id: str, storage_path: str | None = None) -> None:
+    """Delete a document (cascades chunks/alerts), remove its storage file, and clear caches."""
+    clients = [get_client(get_active_token())]
+    if get_secret("SUPABASE_SERVICE_ROLE_KEY"):
+        try:
+            clients.append(get_admin_client())
+        except Exception:
+            pass
+    last_exc: Exception | None = None
+    deleted = False
+    for cl in clients:
+        try:
+            if storage_path:
+                try:
+                    cl.storage.from_(BUCKET_NAME).remove([storage_path])
+                except Exception:
+                    pass
+            cl.table("documents").delete().eq("id", doc_id).execute()
+            deleted = True
+            break
+        except Exception as exc:
+            last_exc = exc
+    if not deleted and last_exc:
+        raise last_exc
+    clear_document_caches()
+    _cached_fetch_document_chunks.clear()
+    clear_alert_caches()
+
+
 def insert_chunks_batch(chunks: list[dict[str, Any]], batch_size: int = 25) -> int:
     """Insert document chunks + embeddings in small batches."""
     client = get_client(get_active_token())
@@ -588,6 +617,33 @@ def insert_schema_dictionary(record: dict[str, Any]) -> dict[str, Any]:
     res = client.table("schema_dictionaries").insert(record).execute()
     clear_schema_caches()
     return res.data[0] if res.data else record
+
+
+def delete_schema_dictionary(schema_id: str, storage_path: str | None = None) -> None:
+    """Delete a SchemaLens data dictionary row + storage object and clear cache."""
+    clients = [get_client(get_active_token())]
+    if get_secret("SUPABASE_SERVICE_ROLE_KEY"):
+        try:
+            clients.append(get_admin_client())
+        except Exception:
+            pass
+    last_exc: Exception | None = None
+    deleted = False
+    for cl in clients:
+        try:
+            if storage_path:
+                try:
+                    cl.storage.from_(BUCKET_NAME).remove([storage_path])
+                except Exception:
+                    pass
+            cl.table("schema_dictionaries").delete().eq("id", schema_id).execute()
+            deleted = True
+            break
+        except Exception as exc:
+            last_exc = exc
+    if not deleted and last_exc:
+        raise last_exc
+    clear_schema_caches()
 
 
 @_cache_data_safe(ttl=30)

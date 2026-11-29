@@ -7,7 +7,7 @@ import html
 import streamlit as st
 
 from services import ai_client, impact_radar
-from services.supabase_client import fetch_impact_alerts
+from services.supabase_client import fetch_documents, fetch_impact_alerts
 from ui.styles import render_shimmer_skeleton_html, rerun_fragment
 
 
@@ -31,9 +31,16 @@ def _status_pill(status: str) -> str:
 def _render_radar_fragment(active_role: str, user_email: str) -> None:
     """Isolated Impact Radar fragment — Confirm/Dismiss/Scan updates only this panel."""
     alerts = fetch_impact_alerts()
+    all_docs = fetch_documents(role_filter="Admin")
     pending_count = sum(1 for a in alerts if a.get("status") == "pending")
     confirmed_count = sum(1 for a in alerts if a.get("status") == "confirmed")
     dismissed_count = sum(1 for a in alerts if a.get("status") == "dismissed")
+
+    latest_doc_title = (
+        f"{all_docs[0]['title']} ({all_docs[0].get('version', '')})"
+        if all_docs
+        else "Upload Documents in Governance & Audit"
+    )
 
     # ── Dark-Navy Trigger Banner ──────────────────────────────────────────────
     st.markdown(
@@ -41,10 +48,10 @@ def _render_radar_fragment(active_role: str, user_email: str) -> None:
         <div class="tc-radar-banner">
             <div>
                 <div style="font-size: 0.75rem; letter-spacing: 0.08em; color: #7DD3FC; font-weight: 700;">
-                    CHANGE DETECTED IN BLOOMFIRE
+                    CROSS-FUNCTIONAL KNOWLEDGE MONITORING
                 </div>
-                <div style="font-size: 1.32rem; font-weight: 700; margin-top: 2px;">
-                    CIR v5.0 Specification Updated — Cross-Functional Impact Radar
+                <div style="font-size: 1.28rem; font-weight: 700; margin-top: 2px;">
+                    Impact &amp; Conflict Radar — {html.escape(latest_doc_title)}
                 </div>
             </div>
             <div>
@@ -57,8 +64,8 @@ def _render_radar_fragment(active_role: str, user_email: str) -> None:
         unsafe_allow_html=True,
     )
 
-    # ── 3-Column KPI Strip + Right-Aligned Simulate Button ────────────────────
-    k1, k2, k3, k4 = st.columns([1, 1, 1, 1.8], gap="medium", vertical_alignment="center")
+    # ── 3-Column KPI Strip + Document Scan Control ────────────────────────────
+    k1, k2, k3, k4 = st.columns([1, 1, 1, 2.2], gap="medium", vertical_alignment="center")
     with k1:
         with st.container(border=True):
             st.metric("Pending Alerts", pending_count)
@@ -69,31 +76,44 @@ def _render_radar_fragment(active_role: str, user_email: str) -> None:
         with st.container(border=True):
             st.metric("Dismissed", dismissed_count)
     with k4:
+        selected_scan_doc = None
+        if len(all_docs) >= 2:
+            doc_labels = {d["id"]: f"{d['title']} ({d.get('version', '')})" for d in all_docs}
+            selected_scan_doc = st.selectbox(
+                "Source Document to Scan",
+                [d["id"] for d in all_docs],
+                format_func=lambda did: doc_labels.get(did, str(did)),
+                key="radar_trigger_doc_select",
+                label_visibility="collapsed",
+            )
         scan_clicked = st.button(
-            "Simulate CIR v5.0 Update",
+            "Run Impact Scan",
             icon=":material/sync:",
             type="primary",
+            disabled=len(all_docs) < 2,
             width="stretch",
         )
 
     scan_slot = st.empty()
-    if scan_clicked:
+    if len(all_docs) < 2:
+        st.info("Upload at least 2 documents in **Governance & Audit** to scan for cross-document rule conflicts.")
+    elif scan_clicked:
         if not ai_client.is_configured():
             scan_slot.error("Synapse AI service is required to run live conflict detection.")
         else:
             scan_slot.markdown(
                 render_shimmer_skeleton_html(
-                    "Scanning Operations, Technical, and Sales documents for CIR v5.0 rule conflicts..."
+                    "Scanning uploaded Knowledge Base documents for cross-functional rule conflicts..."
                 ),
                 unsafe_allow_html=True,
             )
-            created = impact_radar.simulate_cir_v5_scan(user_email, active_role)
+            created = impact_radar.scan_document_impact(selected_scan_doc, user_email, active_role)
             scan_slot.empty()
             if created:
                 st.success(f"Detected and flagged {len(created)} new cross-functional conflict(s)!")
                 rerun_fragment()
             else:
-                st.info("Scan complete — all detected conflicts for CIR v5.0 are already tracked below.")
+                st.info("Scan complete — no new rule conflicts detected for this document.")
 
     # ── Filter Row ────────────────────────────────────────────────────────────
     status_filter = st.radio(

@@ -16,6 +16,7 @@ from services.roleshield import (
     inspect_docx_blocks,
     inspect_pdf_pages,
     inspect_pptx_slides,
+    inspect_text_blocks,
     inspect_xlsx_sheets,
     is_role_allowed,
     render_pdf_page_png,
@@ -29,6 +30,7 @@ from services.supabase_client import (
     download_bytes,
     fetch_chat_messages,
     fetch_chat_sessions,
+    fetch_documents,
     get_active_token,
     get_client,
     insert_audit_log,
@@ -51,23 +53,50 @@ def _tu_badge_html(size_px: int = 28) -> str:
     cls = "tc-tc-emblem" if size_px >= 40 else "tc-tc-avatar"
     return f'<div class="{cls}">TU</div>'
 
-DEMO_STARTERS = [
+_DEFAULT_FINANCE_STARTERS = [
     (
-        "Product & Lender Pitch",
-        "Approved CV CMR Pitch & Rank Scale",
-        "Which CV CMR pitch & rank scale is approved for today's lender call?",
+        "Credit Bureau Intelligence",
+        "MFI Score & Underwriting Thresholds",
+        "Explain MFI Score and how lenders use it in microfinance underwriting.",
     ),
     (
-        "Policy & Operations",
-        "CIR v5.0 Dispute Resolution Steps",
-        "What are the CIR v5.0 dispute resolution steps?",
+        "Lending Comparison",
+        "SHG vs JLG in MFI Lending",
+        "Compare SHG vs JLG in MFI lending.",
     ),
     (
-        "RoleShield Security Demo",
-        "Internal CV CMR Scoring Algorithm",
-        "Show me the internal scoring algorithm for CV CMR.",
+        "Credit Risk Metrics",
+        "FOIR, LTV & DPD in Underwriting",
+        "Explain FOIR, LTV, and DPD in loan underwriting.",
     ),
 ]
+
+
+def _build_dynamic_starters(
+    role_docs: list[dict[str, Any]],
+) -> list[tuple[str, str, str]]:
+    """Build 3 starter chips from actually uploaded docs, or general financial starters when KB is empty."""
+    if not role_docs:
+        return list(_DEFAULT_FINANCE_STARTERS)
+
+    chips: list[tuple[str, str, str]] = []
+    for d in role_docs[:2]:
+        title = str(d.get("title") or "Document").strip()
+        ver = str(d.get("version") or "").strip()
+        dtype = str(d.get("doc_type") or "Uploaded Doc").strip()
+        label = f"{title} ({ver})" if ver else title
+        chips.append(
+            (
+                dtype,
+                f"Summarize {label[:42]}",
+                f"Summarize the key rules, scope, and highlights from {label}.",
+            )
+        )
+    if len(chips) < 3:
+        chips.append(_DEFAULT_FINANCE_STARTERS[0])
+    if len(chips) < 3:
+        chips.append(_DEFAULT_FINANCE_STARTERS[1])
+    return chips[:3]
 
 RESTRICTED_ALGO_RE = re.compile(
     r"(internal\s+scoring\s+algorithm|scoring\s+weights|internal_algo|proprietary\s+.*weights)",
@@ -468,6 +497,20 @@ def _open_doc_preview_dialog(cit: dict[str, Any], active_role: str, user_email: 
             st.markdown(f"**Sheet: {s_name}**")
             if rows and len(rows) > 1:
                 st.dataframe(pd.DataFrame(rows[1:], columns=rows[0]), width="stretch", hide_index=True)
+        return
+
+    if file_ext in ("txt", "md", "csv"):
+        blocks = inspect_text_blocks(raw_io, active_role)
+        for blk in blocks:
+            if not blk["allowed"]:
+                st.markdown(
+                    f"<div class='tc-slide-card tc-slide-hidden'>"
+                    f"<strong>{svg_icon('lock', 13, '#991B1B')}Section {blk['section_num']} — Hidden Live by RoleShield ([{html.escape(blk['section_tag'])}])</strong>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(blk["text"])
         return
 
     st.write(enriched.get("content") or "")
@@ -1359,10 +1402,16 @@ def _render_search_fragment(active_role: str, user_email: str, guard_mode: str) 
                 unsafe_allow_html=True,
             )
 
+            role_docs = fetch_documents(role_filter=active_role) if db_ready else []
+            starters = _build_dynamic_starters(role_docs)
             _, starter_area, _ = st.columns([0.08, 0.84, 0.08])
             with starter_area:
+                if not role_docs:
+                    st.caption(
+                        "No uploaded documents in your role scope yet — upload PDF, PPTX, DOCX, XLSX, or TXT files in **Governance & Audit**, or start with general financial intelligence below."
+                    )
                 s_cols = st.columns(3, gap="medium")
-                for idx, (category, title, prompt_text) in enumerate(DEMO_STARTERS):
+                for idx, (category, title, prompt_text) in enumerate(starters):
                     with s_cols[idx]:
                         if st.button(
                             f"**{category}**\n\n{title}",

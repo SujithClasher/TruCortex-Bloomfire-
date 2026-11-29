@@ -8,13 +8,17 @@ import pandas as pd
 import streamlit as st
 
 from services.roleshield import (
+    build_role_safe_docx,
     build_role_safe_pdf,
     build_role_safe_pptx,
+    build_role_safe_text,
     inspect_docx_blocks,
     inspect_pdf_pages,
     inspect_pptx_slides,
+    inspect_text_blocks,
     inspect_xlsx_sheets,
     render_pdf_page_png,
+    safe_download_filename,
 )
 from services.supabase_client import (
     download_bytes,
@@ -411,6 +415,28 @@ def _render_docx_live_viewer(doc: dict, active_role: str, user_email: str) -> No
 
     _, paper_col, _ = st.columns([0.08, 0.84, 0.08])
     with paper_col:
+        master_docx_dl = download_bytes(doc["storage_path"])
+        safe_docx, hidden_secs = build_role_safe_docx(master_docx_dl, active_role)
+        dl_col, info_col = st.columns([1.4, 2.6], vertical_alignment="center")
+        with dl_col:
+            if st.download_button(
+                label=f"Download Role-Safe DOCX ({active_role})",
+                icon=":material/download:",
+                data=safe_docx.getvalue(),
+                file_name=safe_download_filename(doc["title"], active_role, "docx"),
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                type="primary",
+                width="stretch",
+            ):
+                insert_audit_log(
+                    user_email=user_email,
+                    user_role=active_role,
+                    action_type="ROLESHIELD_EXPORT",
+                    masked_input=doc["title"],
+                    details=f"Downloaded role-safe DOCX; stripped sections: {hidden_secs}",
+                )
+        with info_col:
+            st.caption(f"RoleShield stripped {len(hidden_secs)} restricted section(s) for `{active_role}`.")
         st.markdown(
             f"""
             <div style="background:#FFFFFF; border:1px solid #CBD5E1; border-radius:14px; padding:32px 40px; box-shadow:0 6px 22px rgba(6,59,92,0.06); margin:8px 0;">
@@ -419,6 +445,43 @@ def _render_docx_live_viewer(doc: dict, active_role: str, user_email: str) -> No
             """,
             unsafe_allow_html=True,
         )
+
+
+def _render_text_live_viewer(doc: dict, active_role: str, user_email: str) -> None:
+    """Render TXT/MD/CSV documents with per-section RoleShield gating and safe export."""
+    ext = (doc.get("file_ext") or "txt").lower().lstrip(".")
+    master_txt = download_bytes(doc["storage_path"])
+    blocks = inspect_text_blocks(master_txt, active_role)
+    safe_txt, hidden_secs = build_role_safe_text(master_txt, active_role)
+    if st.download_button(
+        label=f"Download Role-Safe .{ext.upper()} ({active_role})",
+        icon=":material/download:",
+        data=safe_txt.getvalue(),
+        file_name=safe_download_filename(doc["title"], active_role, ext),
+        mime="text/plain",
+        type="primary",
+        width="content",
+    ):
+        insert_audit_log(
+            user_email=user_email,
+            user_role=active_role,
+            action_type="ROLESHIELD_EXPORT",
+            masked_input=doc["title"],
+            details=f"Downloaded role-safe {ext.upper()}; stripped sections: {hidden_secs}",
+        )
+    if not blocks:
+        st.info("No readable text sections found.")
+        return
+    for blk in blocks:
+        if not blk["allowed"]:
+            st.markdown(
+                f"<div class='tc-slide-card tc-slide-hidden'>"
+                f"{svg_icon('lock', 14, '#991B1B')}<strong>Section {blk['section_num']} Hidden Live ([{html.escape(blk['section_tag'])}])</strong>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(blk["text"])
 
 
 def _render_xlsx_live_viewer(doc: dict) -> None:
@@ -450,7 +513,10 @@ def _render_roleshield_fragment(active_role: str, user_email: str) -> None:
 
     docs = fetch_documents(role_filter=active_role)
     if not docs:
-        st.info("No documents accessible for your current role.")
+        st.info(
+            f"No uploaded documents are available for `{active_role}` yet. "
+            "Upload PDF, PPTX, DOCX, XLSX, or TXT files in **Governance & Audit**."
+        )
         return
 
     docs_sorted = sorted(
@@ -507,6 +573,8 @@ def _render_roleshield_fragment(active_role: str, user_email: str) -> None:
         _render_docx_live_viewer(doc, active_role, user_email)
     elif ext in ("xlsx", "xlsm"):
         _render_xlsx_live_viewer(doc)
+    elif ext in ("txt", "md", "csv"):
+        _render_text_live_viewer(doc, active_role, user_email)
     else:
         st.info(f"Live preview for .{ext} is not available.")
 

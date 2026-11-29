@@ -64,10 +64,10 @@ def analyze_document_impact(
             if len(candidate_docs.get(doc_id, [])) < 3:
                 candidate_docs.setdefault(doc_id, []).append((m.get("content") or "")[:1100])
 
-    # Ensure key cross-team docs are checked even if vector score is slightly below threshold
+    # Ensure existing cross-team docs are checked even if vector score is below threshold
     if not candidate_docs:
         for doc_id, d in all_docs.items():
-            if doc_id != trigger_doc["id"] and d.get("doc_type") in ("SOP", "Tech Spec", "Product Deck"):
+            if doc_id != trigger_doc["id"]:
                 chunks = fetch_document_chunks(doc_id)
                 if chunks:
                     candidate_docs[doc_id] = [(c["content"] or "")[:1100] for c in chunks[:3]]
@@ -117,25 +117,33 @@ def analyze_document_impact(
     return created_alerts
 
 
-def simulate_cir_v5_scan(user_email: str, user_role: str) -> list[dict[str, Any]]:
-    """Run live Impact Radar scan using the seeded CIR v5.0 Specification document."""
+def scan_document_impact(
+    doc_id: str | None,
+    user_email: str,
+    user_role: str,
+) -> list[dict[str, Any]]:
+    """Run live Impact Radar scan on any selected (or most recent) uploaded document."""
     docs = fetch_documents(role_filter="Admin")
-    trigger_doc = next(
-        (d for d in docs if "CIR" in d.get("title", "") and "5.0" in (d.get("version", "") + d.get("title", ""))),
-        None,
-    )
+    if len(docs) < 2:
+        return []
+    trigger_doc = next((d for d in docs if d["id"] == doc_id), None) if doc_id else docs[0]
     if not trigger_doc:
         return []
     chunks = fetch_document_chunks(trigger_doc["id"])
-    created = analyze_document_impact(trigger_doc, chunks, similarity_threshold=0.45)
+    created = analyze_document_impact(trigger_doc, chunks, similarity_threshold=0.40)
     insert_audit_log(
         user_email=user_email,
         user_role=user_role,
         action_type="RADAR_SCAN",
-        masked_input=f"Simulated scan on {trigger_doc['title']}",
+        masked_input=f"Impact scan on {trigger_doc['title']} ({trigger_doc.get('version', '')})",
         details=f"Flagged {len(created)} new cross-functional alert(s)",
     )
     return created
+
+
+def simulate_cir_v5_scan(user_email: str, user_role: str) -> list[dict[str, Any]]:
+    """Backwards-compatible wrapper scanning the latest (or specified) uploaded document."""
+    return scan_document_impact(None, user_email, user_role)
 
 
 def review_alert(

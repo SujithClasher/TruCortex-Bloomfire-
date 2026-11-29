@@ -207,19 +207,19 @@ def main() -> None:
     doc_search_q = st.text_input(
         "Search Knowledge Base Documents",
         key="kb_doc_search",
-        placeholder="🔍  Search documents in knowledge base (CIR v5.0, CMR, SOP)...",
+        placeholder="🔍  Search uploaded documents in knowledge base (title, type, product line, owner)...",
         label_visibility="collapsed",
     )
 
     if not supabase_client.is_configured():
         st.warning(
-            "Supabase is not configured yet. Follow the 3-step setup below to activate the live ManCom demo."
+            "Supabase is not configured yet. Follow the setup steps below to activate TruCortex + Bloomfire."
         )
         st.markdown(
             """
             1. Create a free Supabase project and run [`sql/schema.sql`](sql/schema.sql) in **Supabase → SQL Editor**.
             2. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and fill in `GROQ_API_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY`.
-            3. Run `python scripts/seed_demo.py` once to upload the 5 synthetic CIBIL demo documents & create the demo role accounts.
+            3. Open **Governance & Audit** to upload your own PDF, PPTX, DOCX, XLSX, or TXT knowledge documents.
             """
         )
         return

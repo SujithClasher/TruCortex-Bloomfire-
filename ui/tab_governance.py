@@ -9,7 +9,14 @@ import streamlit as st
 
 from services import ai_client, impact_radar, ingestion, schemalens
 from services.roleshield import ALL_ROLES
-from services.supabase_client import fetch_audit_logs, fetch_documents, insert_audit_log
+from services.supabase_client import (
+    delete_document,
+    delete_schema_dictionary,
+    fetch_audit_logs,
+    fetch_documents,
+    fetch_schema_dictionaries,
+    insert_audit_log,
+)
 
 _STANDARD_AUDIT_ACTIONS = [
     "SEARCH",
@@ -58,13 +65,13 @@ def render_governance_tab(active_role: str, user_email: str) -> None:
             with st.form("doc_upload_form"):
                 uploaded = st.file_uploader(
                     "Choose document (max 15 MB)",
-                    type=["pdf", "pptx", "docx", "xlsx", "txt"],
+                    type=["pdf", "pptx", "docx", "xlsx", "txt", "md", "csv"],
                 )
-                title = st.text_input("Document Title", placeholder="e.g., CIR v5.0 Addendum")
+                title = st.text_input("Document Title", placeholder="e.g., Credit Underwriting Policy v2.0")
                 r1, r2, r3 = st.columns(3)
                 doc_type = r1.selectbox("Doc Type", ["Policy", "SOP", "Product Deck", "Tech Spec"])
-                product_line = r2.text_input("Product Line", value="Consumer CIR")
-                version = r3.text_input("Version", value="v5.0")
+                product_line = r2.text_input("Product Line", value="General", placeholder="e.g., Consumer Credit, MSME")
+                version = r3.text_input("Version", value="v1.0")
 
                 r4, r5 = st.columns(2)
                 status = r4.selectbox("Approval Status", ["Approved", "Under Review", "Outdated"])
@@ -196,8 +203,55 @@ def render_governance_tab(active_role: str, user_email: str) -> None:
                 })
             df_registry = pd.DataFrame(registry_rows)
             st.dataframe(df_registry, width="stretch", hide_index=True)
+
+            with st.expander("Manage / Remove Uploaded Assets", expanded=False):
+                del_d1, del_d2 = st.columns([3, 1], vertical_alignment="bottom")
+                doc_opts = {d["id"]: f"{d['title']} ({d['version']}) · .{d.get('file_ext', '').upper()}" for d in all_docs}
+                sel_del_doc = del_d1.selectbox(
+                    "Select Document to Delete",
+                    list(doc_opts.keys()),
+                    format_func=lambda k: doc_opts.get(k, str(k)),
+                    key="gov_del_doc_sel",
+                )
+                if del_d2.button("Delete Doc", key="gov_del_doc_btn", icon=":material/delete:", width="stretch"):
+                    target_doc = next((d for d in all_docs if d["id"] == sel_del_doc), None)
+                    if target_doc:
+                        delete_document(target_doc["id"], target_doc.get("storage_path"))
+                        insert_audit_log(
+                            user_email=user_email,
+                            user_role=active_role,
+                            action_type="DOC_DELETED",
+                            masked_input=f"{target_doc.get('title')} ({target_doc.get('version')})",
+                            details="Deleted document & indexed chunks from vault",
+                        )
+                        st.success(f"Removed **{target_doc.get('title')}**.")
+                        st.rerun()
+
+                schemas_all = fetch_schema_dictionaries(role_filter="Admin")
+                if schemas_all:
+                    sc1, sc2 = st.columns([3, 1], vertical_alignment="bottom")
+                    sc_opts = {s["id"]: f"{s['schema_name']} ({s.get('vertical', '')})" for s in schemas_all}
+                    sel_del_sc = sc1.selectbox(
+                        "Select Data Dictionary to Delete",
+                        list(sc_opts.keys()),
+                        format_func=lambda k: sc_opts.get(k, str(k)),
+                        key="gov_del_schema_sel",
+                    )
+                    if sc2.button("Delete Schema", key="gov_del_schema_btn", icon=":material/delete:", width="stretch"):
+                        target_sc = next((s for s in schemas_all if s["id"] == sel_del_sc), None)
+                        if target_sc:
+                            delete_schema_dictionary(target_sc["id"], target_sc.get("storage_path"))
+                            insert_audit_log(
+                                user_email=user_email,
+                                user_role=active_role,
+                                action_type="SCHEMA_DELETED",
+                                masked_input=str(target_sc.get("schema_name")),
+                                details="Removed Excel Data Dictionary from SchemaLens",
+                            )
+                            st.success(f"Removed **{target_sc.get('schema_name')}**.")
+                            st.rerun()
         else:
-            st.info("No documents published to the knowledge base yet.")
+            st.info("No documents published to the knowledge base yet. Use the upload form above to add your documents.")
     except Exception as exc:
         st.warning(f"Could not load document registry: {exc}")
 

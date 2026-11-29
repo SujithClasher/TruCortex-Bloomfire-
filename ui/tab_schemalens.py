@@ -11,18 +11,40 @@ from services.supabase_client import fetch_schema_dictionaries
 from ui.icons import svg_icon
 from ui.styles import render_shimmer_skeleton_html
 
-DEFAULT_LEGACY_SQL = """-- Legacy script submitted for SchemaLens audit
-SELECT
-    c.bureau_id,
-    c.pan_number,
-    c.score_band,
-    SUM(a.active_balance) AS total_balance,
-    COUNT(a.account_id) AS total_accounts
-FROM CONSUMER_MASTER c
-JOIN ACCOUNT_SUMMARY a ON c.bureau_id = a.bureau_id
-JOIN ENQUIRY_LOG e ON c.bureau_id = e.bureau_id
-WHERE e.enquiry_type_code = 'ENQ_04'
-GROUP BY c.bureau_id, c.pan_number, c.score_band;"""
+def _build_dynamic_samples(metadata: dict) -> tuple[str, str, str]:
+    """Generate dynamic NL prompts and a starter audit SQL from the uploaded dictionary tables."""
+    tables = metadata.get("tables") or {}
+    t_names = list(tables.keys())
+    if not t_names:
+        return (
+            "Summarize key metrics grouped by category",
+            "Count child records joined safely to parent records",
+            "-- Paste a SQL script to audit against your uploaded Data Dictionary\nSELECT * FROM TABLE_NAME;",
+        )
+    t1 = t_names[0]
+    t1_cols = [c.get("column_name", "id") for c in (tables.get(t1) or []) if c.get("column_name")]
+    dim_col = next((c for c in t1_cols if not c.endswith("_id")), t1_cols[0] if t1_cols else "id")
+    if len(t_names) >= 2:
+        t2 = t_names[1]
+        t2_cols = [c.get("column_name", "id") for c in (tables.get(t2) or []) if c.get("column_name")]
+        pk1 = next((c.get("column_name") for c in tables[t1] if c.get("key_type") == "PK"), t1_cols[0] if t1_cols else "id")
+        fk2 = next((c.get("column_name") for c in tables[t2] if c.get("key_type") in ("FK", "PK")), pk1)
+        metric_col = next((c for c in t2_cols if not c.endswith("_id") and c != fk2), t2_cols[-1] if t2_cols else "val")
+        s1 = f"Count {t2} records by {dim_col} from {t1}"
+        s2 = f"Summarize {metric_col} in {t2} per {dim_col} using pre-aggregated CTEs"
+        legacy_sql = (
+            f"-- Legacy script submitted for SchemaLens audit\n"
+            f"SELECT a.{dim_col}, COUNT(b.{fk2}) AS row_cnt\n"
+            f"FROM {t1} a\n"
+            f"JOIN {t2} b ON a.{pk1} = b.{fk2}\n"
+            f"GROUP BY a.{dim_col};"
+        )
+        return s1, s2, legacy_sql
+
+    s1 = f"Count records in {t1} grouped by {dim_col}"
+    s2 = f"Summarize {t1} columns by {dim_col}"
+    legacy_sql = f"SELECT {dim_col}, COUNT(*) AS cnt FROM {t1} GROUP BY {dim_col};"
+    return s1, s2, legacy_sql
 
 
 def _render_sql_card(title: str, sql_text: str, matches_rules: bool = True) -> None:
@@ -72,14 +94,15 @@ def _render_schemalens_fragment(active_role: str, user_email: str, guard_mode: s
     if not schemas:
         st.markdown(
             f"""
-            <div class="tc-card" style="border-left: 5px solid #DC2626; background: #FEF6F6;">
-                <span class="tc-pill tc-pill-red">RoleShield / RLS Restricted</span>
+            <div class="tc-card" style="border-left: 5px solid #007A8C; background: #F8FAFC;">
+                <span class="tc-pill tc-pill-teal">SchemaLens Ready</span>
                 <span class="tc-pill tc-pill-navy">Active Role: {html.escape(active_role)}</span>
-                <h4 style="margin: 8px 0 4px 0; color: #991B1B;">Data Dictionary Access Restricted</h4>
-                <p style="margin: 0; color: #7F1D1D;">
-                    Your current role (<strong>{html.escape(active_role)}</strong>) does not have permission to view
-                    internal bureau Data Dictionaries. Switch to <strong>Analytics</strong>, <strong>Technical</strong>,
-                    or <strong>Product</strong> in the sidebar to explore SchemaLens.
+                <h4 style="margin: 8px 0 4px 0; color: #063B5C;">No Excel Data Dictionary Available</h4>
+                <p style="margin: 0; color: #334155;">
+                    Either no Excel Data Dictionaries (<code>.xlsx</code> with <code>Tables_Columns</code> and
+                    <code>Relationships</code> sheets) have been uploaded yet, or your active role
+                    (<strong>{html.escape(active_role)}</strong>) does not have access to the uploaded schemas.
+                    Upload one in <strong>Governance &amp; Audit</strong> or switch roles in the sidebar.
                 </p>
             </div>
             """,
@@ -177,28 +200,27 @@ def _render_schemalens_fragment(active_role: str, user_email: str, guard_mode: s
                 )
 
     elif sub_view.startswith("2."):
+        s1_prompt, s2_prompt, _ = _build_dynamic_samples(metadata)
         sample_c1, sample_c2 = st.columns(2, gap="small")
         with sample_c1:
             if st.button(
-                'Sample 1: "Total active balance by score band"',
+                f'Sample 1: "{s1_prompt[:46]}"',
                 icon=":material/terminal:",
                 width="stretch",
             ):
-                st.session_state["schemalens_nl_q"] = "Total active balance by score band"
+                st.session_state["schemalens_nl_q"] = s1_prompt
         with sample_c2:
             if st.button(
-                'Sample 2: "Active accounts and enquiries by score band"',
+                f'Sample 2: "{s2_prompt[:46]}"',
                 icon=":material/terminal:",
                 width="stretch",
             ):
-                st.session_state["schemalens_nl_q"] = (
-                    "Total active balance and ENQ_04 enquiry count by score band for Active accounts"
-                )
+                st.session_state["schemalens_nl_q"] = s2_prompt
 
         nl_question = st.text_input(
             "Describe the metric or query in plain English",
             key="schemalens_nl_q",
-            placeholder="e.g., Total active balance and enquiry count by score band for Active accounts",
+            placeholder=f"e.g., {s1_prompt}",
         )
 
         gen_clicked = st.button("Generate Safe SQL", icon=":material/code:", type="primary", width="content")
@@ -261,9 +283,10 @@ def _render_schemalens_fragment(active_role: str, user_email: str, guard_mode: s
                     )
 
     else:
+        _, _, starter_sql = _build_dynamic_samples(metadata)
         legacy_sql = st.text_area(
-            "Paste a legacy SQL script to audit against certified metadata & Bloomfire rules",
-            value=DEFAULT_LEGACY_SQL,
+            "Paste a legacy SQL script to audit against certified metadata & Knowledge Base rules",
+            value=starter_sql,
             height=210,
         )
         audit_clicked = st.button("Audit Script", icon=":material/policy:", type="primary", width="content")
@@ -277,7 +300,7 @@ def _render_schemalens_fragment(active_role: str, user_email: str, guard_mode: s
             else:
                 audit_slot.markdown(
                     render_shimmer_skeleton_html(
-                        "Auditing table/column refs, 1:N joins, and CIR v5.0 Bloomfire rules..."
+                        "Auditing table/column refs, 1:N joins, and Knowledge Base rules..."
                     ),
                     unsafe_allow_html=True,
                 )
