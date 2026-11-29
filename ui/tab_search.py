@@ -846,7 +846,7 @@ def _stream_and_persist_turn(
     if src_rail_slot is not None:
         if cits:
             with src_rail_slot.container():
-                _render_sources_rail(cits)
+                _render_sources_rail(cits, key_prefix="live")
         else:
             src_rail_slot.empty()
     elif cits:
@@ -858,7 +858,7 @@ def _stream_and_persist_turn(
                 )
 
 
-def _render_sources_rail(citations: list[dict[str, Any]]) -> None:
+def _render_sources_rail(citations: list[dict[str, Any]], key_prefix: str = "hist") -> None:
     """Render the sticky Cited Sources Inspector rail."""
     st.markdown('<div class="tc-sources-sticky">', unsafe_allow_html=True)
     st.markdown(f"#### Cited Sources ({len(citations)})")
@@ -907,7 +907,7 @@ def _render_sources_rail(citations: list[dict[str, Any]]) -> None:
         if cit.get("document_id"):
             if st.button(
                 f"Open Live View (Slide/Page {cit['page_or_slide']})",
-                key=f"open_live_src_{cit['source_num']}_{cit.get('document_id')}_{cit.get('page_or_slide')}",
+                key=f"open_live_src_{key_prefix}_{cit['source_num']}_{cit.get('document_id')}_{cit.get('page_or_slide')}",
                 icon=":material/visibility:",
                 width="stretch",
             ):
