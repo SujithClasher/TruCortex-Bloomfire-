@@ -201,8 +201,15 @@ def render_governance_tab(active_role: str, user_email: str) -> None:
     except Exception as exc:
         st.warning(f"Could not load document registry: {exc}")
 
-    # ── Zero-PII Audit Log ────────────────────────────────────────────────────
+    # ── Zero-PII Audit Log (isolated fragment for smooth filtering) ──────────
     st.divider()
+    _render_audit_log_fragment()
+
+
+@st.fragment
+def _render_audit_log_fragment() -> None:
+    """Isolated Audit Log filter & table fragment."""
+    logs = fetch_audit_logs(limit=60)
     st.markdown("#### Zero-PII Governance & Security Audit Log")
     if not logs:
         st.info("No audit log entries recorded yet.")

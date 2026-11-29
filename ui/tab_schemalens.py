@@ -9,6 +9,7 @@ import streamlit as st
 from services import ai_client, guardllm, schemalens
 from services.supabase_client import fetch_schema_dictionaries
 from ui.icons import svg_icon
+from ui.styles import render_shimmer_skeleton_html
 
 DEFAULT_LEGACY_SQL = """-- Legacy script submitted for SchemaLens audit
 SELECT
@@ -49,8 +50,9 @@ def _render_sql_card(title: str, sql_text: str, matches_rules: bool = True) -> N
     st.code(sql_text, language="sql")
 
 
-def render_schemalens_tab(active_role: str, user_email: str, guard_mode: str) -> None:
-    """Render View 4: SchemaLens Data Map & Safe SQL."""
+@st.fragment
+def _render_schemalens_fragment(active_role: str, user_email: str, guard_mode: str) -> None:
+    """Isolated SchemaLens fragment — SQL generation and audit updates only this panel."""
     st.markdown(
         """
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
@@ -199,7 +201,10 @@ def render_schemalens_tab(active_role: str, user_email: str, guard_mode: str) ->
             placeholder="e.g., Total active balance and enquiry count by score band for Active accounts",
         )
 
-        if st.button("Generate Safe SQL", icon=":material/code:", type="primary", width="content"):
+        gen_clicked = st.button("Generate Safe SQL", icon=":material/code:", type="primary", width="content")
+        sql_slot = st.empty()
+
+        if gen_clicked:
             if not nl_question.strip():
                 st.warning("Enter a plain-English analytics question.")
             elif not ai_client.is_configured():
@@ -222,32 +227,38 @@ def render_schemalens_tab(active_role: str, user_email: str, guard_mode: str) ->
                             f'<div class="tc-guard-masked">{svg_icon("shield_check", 16, "#854D0E")}{html.escape(guard.message)}</div>',
                             unsafe_allow_html=True,
                         )
-                    with st.spinner("Generating pre-aggregated Safe SQL grounded in approved Data Dictionary..."):
-                        res = schemalens.run_safe_sql(
-                            guard.masked_text,
-                            metadata,
-                            user_email=user_email,
-                            user_role=active_role,
-                        )
+                    sql_slot.markdown(
+                        render_shimmer_skeleton_html(
+                            "Generating pre-aggregated Safe SQL grounded in approved Data Dictionary..."
+                        ),
+                        unsafe_allow_html=True,
+                    )
+                    res = schemalens.run_safe_sql(
+                        guard.masked_text,
+                        metadata,
+                        user_email=user_email,
+                        user_role=active_role,
+                    )
                     st.session_state["schemalens_sql_res"] = res
 
         sql_res = st.session_state.get("schemalens_sql_res")
         if sql_res:
-            if sql_res.get("validation_errors"):
-                st.warning(
-                    "SQL Validator flagged issues: " + " | ".join(sql_res["validation_errors"])
+            with sql_slot.container():
+                if sql_res.get("validation_errors"):
+                    st.warning(
+                        "SQL Validator flagged issues: " + " | ".join(sql_res["validation_errors"])
+                    )
+                _render_sql_card(
+                    "Generated Safe SQL",
+                    sql_res.get("sql", ""),
+                    matches_rules=bool(sql_res.get("matches_bloomfire_rules"))
+                    and bool(sql_res.get("validation_passed", True)),
                 )
-            _render_sql_card(
-                "Generated Safe SQL",
-                sql_res.get("sql", ""),
-                matches_rules=bool(sql_res.get("matches_bloomfire_rules"))
-                and bool(sql_res.get("validation_passed", True)),
-            )
-            st.markdown(f"**Why this SQL is safe:** {sql_res.get('explanation', '')}")
-            if sql_res.get("join_warnings_addressed"):
-                st.info(
-                    "Join Checks applied: " + " | ".join(sql_res["join_warnings_addressed"])
-                )
+                st.markdown(f"**Why this SQL is safe:** {sql_res.get('explanation', '')}")
+                if sql_res.get("join_warnings_addressed"):
+                    st.info(
+                        "Join Checks applied: " + " | ".join(sql_res["join_warnings_addressed"])
+                    )
 
     else:
         legacy_sql = st.text_area(
@@ -255,55 +266,69 @@ def render_schemalens_tab(active_role: str, user_email: str, guard_mode: str) ->
             value=DEFAULT_LEGACY_SQL,
             height=210,
         )
-        if st.button("Audit Script", icon=":material/policy:", type="primary", width="content"):
+        audit_clicked = st.button("Audit Script", icon=":material/policy:", type="primary", width="content")
+        audit_slot = st.empty()
+
+        if audit_clicked:
             if not legacy_sql.strip():
                 st.warning("Paste an SQL script to audit.")
             elif not ai_client.is_configured():
                 st.error("Synapse AI service is required to audit SQL scripts.")
             else:
-                with st.spinner("Auditing table/column refs, 1:N joins, and CIR v5.0 Bloomfire rules..."):
-                    audit_res = schemalens.run_legacy_audit(
-                        legacy_sql,
-                        metadata,
-                        user_email=user_email,
-                        user_role=active_role,
-                    )
+                audit_slot.markdown(
+                    render_shimmer_skeleton_html(
+                        "Auditing table/column refs, 1:N joins, and CIR v5.0 Bloomfire rules..."
+                    ),
+                    unsafe_allow_html=True,
+                )
+                audit_res = schemalens.run_legacy_audit(
+                    legacy_sql,
+                    metadata,
+                    user_email=user_email,
+                    user_role=active_role,
+                )
                 st.session_state["schemalens_audit_res"] = audit_res
 
         audit_res = st.session_state.get("schemalens_audit_res")
         if audit_res:
-            status = audit_res.get("status", "WARNINGS")
-            pill_cls = (
-                "tc-pill-green"
-                if status == "PASS"
-                else ("tc-pill-red" if status == "FAILED" else "tc-pill-amber")
-            )
-            st.markdown(
-                f'<div class="tc-card"><span class="tc-pill {pill_cls}">Audit Status: {html.escape(status)}</span>'
-                f'<p style="margin:8px 0 0 0;">{html.escape(audit_res.get("summary", ""))}</p></div>',
-                unsafe_allow_html=True,
-            )
-
-            c1, c2, c3 = st.columns(3, gap="medium")
-            with c1:
-                with st.container(border=True):
-                    st.markdown("**Unknown / Deprecated Refs**")
-                    for item in audit_res.get("unknown_or_deprecated") or ["None"]:
-                        st.write(f"• {item}")
-            with c2:
-                with st.container(border=True):
-                    st.markdown("**1:N Join Duplication Risks**")
-                    for item in audit_res.get("join_risks") or ["None"]:
-                        st.write(f"• {item}")
-            with c3:
-                with st.container(border=True):
-                    st.markdown("**Bloomfire Rule Violations**")
-                    for item in audit_res.get("rule_violations") or ["None"]:
-                        st.write(f"• {item}")
-
-            if audit_res.get("recommended_sql"):
-                _render_sql_card(
-                    "Recommended Safe SQL",
-                    audit_res["recommended_sql"],
-                    matches_rules=True,
+            with audit_slot.container():
+                status = audit_res.get("status", "WARNINGS")
+                pill_cls = (
+                    "tc-pill-green"
+                    if status == "PASS"
+                    else ("tc-pill-red" if status == "FAILED" else "tc-pill-amber")
                 )
+                st.markdown(
+                    f'<div class="tc-card"><span class="tc-pill {pill_cls}">Audit Status: {html.escape(status)}</span>'
+                    f'<p style="margin:8px 0 0 0;">{html.escape(audit_res.get("summary", ""))}</p></div>',
+                    unsafe_allow_html=True,
+                )
+
+                c1, c2, c3 = st.columns(3, gap="medium")
+                with c1:
+                    with st.container(border=True):
+                        st.markdown("**Unknown / Deprecated Refs**")
+                        for item in audit_res.get("unknown_or_deprecated") or ["None"]:
+                            st.write(f"• {item}")
+                with c2:
+                    with st.container(border=True):
+                        st.markdown("**1:N Join Duplication Risks**")
+                        for item in audit_res.get("join_risks") or ["None"]:
+                            st.write(f"• {item}")
+                with c3:
+                    with st.container(border=True):
+                        st.markdown("**Bloomfire Rule Violations**")
+                        for item in audit_res.get("rule_violations") or ["None"]:
+                            st.write(f"• {item}")
+
+                if audit_res.get("recommended_sql"):
+                    _render_sql_card(
+                        "Recommended Safe SQL",
+                        audit_res["recommended_sql"],
+                        matches_rules=True,
+                    )
+
+
+def render_schemalens_tab(active_role: str, user_email: str, guard_mode: str) -> None:
+    """Render View 4: SchemaLens Data Map & Safe SQL."""
+    _render_schemalens_fragment(active_role, user_email, guard_mode)

@@ -70,12 +70,17 @@ h3, h4, .tc-card-title {
     background: #94A3B8;
 }
 
-/* Hide default Streamlit chrome & clutter */
+/* Hide default Streamlit chrome, Running... widget, and stale fade flicker */
 #MainMenu {visibility: hidden;}
 footer {visibility: hidden;}
 [data-testid="stDecoration"] {display: none;}
 [data-testid="stDeployButton"] {display: none;}
 [data-testid="stToolbar"] {visibility: hidden; height: 0;}
+[data-testid="stStatusWidget"] {visibility: hidden;}
+[data-stale="true"] {
+    opacity: 1 !important;
+    transition: opacity 0.15s ease;
+}
 header[data-testid="stHeader"] {
     background: transparent;
     height: 2.2rem;
@@ -770,8 +775,109 @@ div.stButton > button:hover {
     color: #475569;
     font-variant-numeric: tabular-nums;
 }
+
+/* Claude-style Synapse AI Typing Dots (#00A6CA) */
+@keyframes pulseDot {
+    0%, 80%, 100% { transform: scale(0.65); opacity: 0.35; }
+    40% { transform: scale(1.0); opacity: 1; }
+}
+.tc-typing-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 2px;
+    color: #475569;
+    font-size: 0.88rem;
+    font-weight: 500;
+}
+.tc-typing-dots {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+.tc-typing-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #00A6CA;
+    display: inline-block;
+    animation: pulseDot 1.3s ease-in-out infinite;
+}
+.tc-typing-dot:nth-child(2) { animation-delay: 0.18s; }
+.tc-typing-dot:nth-child(3) { animation-delay: 0.36s; }
+
+/* Smooth Shimmer Skeleton Cards (Impact Radar & SchemaLens SQL) */
+@keyframes shimmer {
+    0% { background-position: -450px 0; }
+    100% { background-position: 450px 0; }
+}
+.tc-shimmer-card {
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 14px;
+    padding: 18px 20px;
+    margin: 10px 0 14px 0;
+    box-shadow: 0 2px 8px rgba(6, 59, 92, 0.04);
+}
+.tc-shimmer-label {
+    font-size: 0.84rem;
+    font-weight: 600;
+    color: #007A8C;
+    margin-bottom: 12px;
+}
+.tc-shimmer-line {
+    height: 12px;
+    border-radius: 6px;
+    margin-bottom: 10px;
+    background: linear-gradient(90deg, #EEF4F8 25%, #E0ECF3 50%, #EEF4F8 75%);
+    background-size: 900px 100%;
+    animation: shimmer 1.35s infinite linear;
+}
+.tc-shimmer-line:last-child {
+    margin-bottom: 0;
+}
 </style>
 """
+
+
+def render_typing_indicator_html(status_text: str = "Verifying with GuardLLM & RoleShield...") -> str:
+    """Return HTML for the Claude-style 3 pulsing TransUnion-teal dots indicator."""
+    import html
+
+    return (
+        '<div class="tc-typing-indicator">'
+        '<span class="tc-typing-dots">'
+        '<span class="tc-typing-dot"></span>'
+        '<span class="tc-typing-dot"></span>'
+        '<span class="tc-typing-dot"></span>'
+        "</span>"
+        f"<span>{html.escape(status_text)}</span>"
+        "</div>"
+    )
+
+
+def render_shimmer_skeleton_html(label: str = "Analyzing with Synapse AI...") -> str:
+    """Return HTML for a light-slate shimmer skeleton card while Groq completes."""
+    import html
+
+    return (
+        '<div class="tc-shimmer-card">'
+        f'<div class="tc-shimmer-label">{html.escape(label)}</div>'
+        '<div class="tc-shimmer-line" style="width: 92%;"></div>'
+        '<div class="tc-shimmer-line" style="width: 78%;"></div>'
+        '<div class="tc-shimmer-line" style="width: 60%;"></div>'
+        "</div>"
+    )
+
+
+def rerun_fragment() -> None:
+    """Rerun only the active @st.fragment when inside a fragment rerun, else fall back to app rerun."""
+    from streamlit.errors import StreamlitAPIException
+
+    try:
+        st.rerun(scope="fragment")
+    except StreamlitAPIException:
+        st.rerun()
 
 
 def inject_styles() -> None:

@@ -22,6 +22,7 @@ from services.supabase_client import (
     insert_audit_log,
 )
 from ui.icons import svg_icon
+from ui.styles import rerun_fragment
 
 
 def _render_locked_canvas(unit_label: str, tag: str, allowed_roles: list[str], active_role: str) -> None:
@@ -92,39 +93,46 @@ def _render_pptx_live_viewer(doc: dict, active_role: str, user_email: str) -> No
         return
 
     slide_state_key = f"pptx_slide_idx_{doc['id']}"
+    sync_pptx_key = f"sync_pptx_{doc['id']}"
     jump_page = st.session_state.pop("roleshield_selected_page", None)
     if jump_page is not None:
         st.session_state[slide_state_key] = max(1, min(total_slides, int(jump_page)))
+        st.session_state[sync_pptx_key] = True
     elif slide_state_key not in st.session_state:
         st.session_state[slide_state_key] = 1
+        st.session_state[sync_pptx_key] = True
 
     cur_slide_num = max(1, min(total_slides, int(st.session_state[slide_state_key])))
 
     # Navigation Bar
     nav1, nav2, nav3, nav4 = st.columns([1, 2.2, 1, 1.4], vertical_alignment="center")
+    sel_key = f"pptx_select_{doc['id']}"
     with nav1:
         if st.button("Prev Slide", icon=":material/chevron_left:", disabled=(cur_slide_num <= 1), width="stretch"):
             st.session_state[slide_state_key] = cur_slide_num - 1
-            st.rerun()
+            st.session_state[sync_pptx_key] = True
+            rerun_fragment()
     with nav2:
+        if st.session_state.pop(sync_pptx_key, False) or sel_key not in st.session_state:
+            st.session_state[sel_key] = cur_slide_num
         chosen_slide = st.selectbox(
             "Slide",
             list(range(1, total_slides + 1)),
-            index=cur_slide_num - 1,
             format_func=lambda n: (
                 f"Slide {n} of {total_slides}: {slides_info[n - 1]['title'][:42]}"
                 + (" [Hidden Live]" if not slides_info[n - 1]["allowed"] else "")
             ),
-            key=f"pptx_select_{doc['id']}",
+            key=sel_key,
             label_visibility="collapsed",
         )
         if chosen_slide != cur_slide_num:
             st.session_state[slide_state_key] = chosen_slide
-            st.rerun()
+            rerun_fragment()
     with nav3:
         if st.button("Next Slide", icon=":material/chevron_right:", disabled=(cur_slide_num >= total_slides), width="stretch"):
             st.session_state[slide_state_key] = cur_slide_num + 1
-            st.rerun()
+            st.session_state[sync_pptx_key] = True
+            rerun_fragment()
     with nav4:
         view_mode = st.radio(
             "Layout",
@@ -210,7 +218,8 @@ def _render_pptx_live_viewer(doc: dict, active_role: str, user_email: str) -> No
                     width="stretch",
                 ):
                     st.session_state[slide_state_key] = sl_num
-                    st.rerun()
+                    st.session_state[sel_key] = sl_num
+                    rerun_fragment()
         return
 
     # Grid Overview Mode (4-column equal-height rows)
@@ -264,35 +273,42 @@ def _render_pdf_live_viewer(doc: dict, active_role: str, user_email: str) -> Non
         return
 
     page_state_key = f"pdf_page_idx_{doc['id']}"
+    sync_pdf_key = f"sync_pdf_{doc['id']}"
     jump_page = st.session_state.pop("roleshield_selected_page", None)
     if jump_page is not None:
         st.session_state[page_state_key] = max(1, min(total_pages, int(jump_page)))
+        st.session_state[sync_pdf_key] = True
     elif page_state_key not in st.session_state:
         st.session_state[page_state_key] = 1
+        st.session_state[sync_pdf_key] = True
 
     cur_page = max(1, min(total_pages, int(st.session_state[page_state_key])))
 
     c1, c2, c3, c4 = st.columns([1, 2, 1, 1.8], vertical_alignment="center")
+    pdf_sel_key = f"pdf_select_{doc['id']}"
     with c1:
         if st.button("Prev Page", icon=":material/chevron_left:", disabled=(cur_page <= 1), width="stretch"):
             st.session_state[page_state_key] = cur_page - 1
-            st.rerun()
+            st.session_state[sync_pdf_key] = True
+            rerun_fragment()
     with c2:
+        if st.session_state.pop(sync_pdf_key, False) or pdf_sel_key not in st.session_state:
+            st.session_state[pdf_sel_key] = cur_page
         chosen_page = st.selectbox(
             "Page",
             list(range(1, total_pages + 1)),
-            index=cur_page - 1,
             format_func=lambda p: f"Page {p} of {total_pages}" + (" [Hidden Live]" if not pages_meta[p - 1]["allowed"] else ""),
-            key=f"pdf_select_{doc['id']}",
+            key=pdf_sel_key,
             label_visibility="collapsed",
         )
         if chosen_page != cur_page:
             st.session_state[page_state_key] = chosen_page
-            st.rerun()
+            rerun_fragment()
     with c3:
         if st.button("Next Page", icon=":material/chevron_right:", disabled=(cur_page >= total_pages), width="stretch"):
             st.session_state[page_state_key] = cur_page + 1
-            st.rerun()
+            st.session_state[sync_pdf_key] = True
+            rerun_fragment()
     with c4:
         dl_clicked = st.download_button(
             label=f"Download Role-Safe PDF ({active_role})",
@@ -424,8 +440,9 @@ def _render_xlsx_live_viewer(doc: dict) -> None:
     st.dataframe(df, width="stretch", hide_index=True)
 
 
-def render_roleshield_tab(active_role: str, user_email: str) -> None:
-    """Render View 3: RoleShield Vault — Live PPTX, PDF, DOCX & XLSX Viewer."""
+@st.fragment
+def _render_roleshield_fragment(active_role: str, user_email: str) -> None:
+    """Isolated RoleShield Vault fragment for zero-flicker slide & page navigation."""
     st.markdown("### RoleShield Vault — Live Document Viewer")
     st.caption(
         "Streams one single master file and enforces live RoleShield slide/page/section locks per logged-in role—zero duplicate copies saved."
@@ -492,3 +509,8 @@ def render_roleshield_tab(active_role: str, user_email: str) -> None:
         _render_xlsx_live_viewer(doc)
     else:
         st.info(f"Live preview for .{ext} is not available.")
+
+
+def render_roleshield_tab(active_role: str, user_email: str) -> None:
+    """Render View 3: RoleShield Vault — Live PPTX, PDF, DOCX & XLSX Viewer."""
+    _render_roleshield_fragment(active_role, user_email)

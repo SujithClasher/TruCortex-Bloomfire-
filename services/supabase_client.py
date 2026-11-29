@@ -174,6 +174,44 @@ def switch_demo_role(role_tier: str) -> dict[str, Any]:
         }
 
 
+def _token_cache_key() -> str:
+    """Scope cached Supabase reads strictly to the active user JWT so RLS is never leaked across roles."""
+    return get_active_token() or "__anon__"
+
+
+def _cache_data_safe(ttl: int = 30):
+    """Apply @st.cache_data when Streamlit is available, falling back to a passthrough in bare scripts."""
+    try:
+        import streamlit as st
+
+        return st.cache_data(ttl=ttl, show_spinner=False)
+    except Exception:
+        def _decorator(fn):
+            fn.clear = lambda: None  # type: ignore[attr-defined]
+            return fn
+        return _decorator
+
+
+@_cache_data_safe(ttl=120)
+def _cached_download_bytes(storage_path: str, token_key: str) -> bytes:
+    token = None if token_key == "__anon__" else token_key
+    client = get_client(token)
+    return client.storage.from_(BUCKET_NAME).download(storage_path)
+
+
+@_cache_data_safe(ttl=30)
+def _cached_fetch_documents(token_key: str) -> list[dict[str, Any]]:
+    token = None if token_key == "__anon__" else token_key
+    client = get_client(token)
+    res = client.table("documents").select("*").order("created_at", desc=True).execute()
+    return res.data or []
+
+
+def clear_document_caches() -> None:
+    _cached_fetch_documents.clear()
+    _cached_download_bytes.clear()
+
+
 def upload_bytes(storage_path: str, data: bytes, content_type: str = "application/octet-stream") -> str:
     """Upload raw bytes directly to Supabase Storage without touching local disk."""
     client = get_client(get_active_token())
@@ -182,34 +220,33 @@ def upload_bytes(storage_path: str, data: bytes, content_type: str = "applicatio
         file=data,
         file_options={"content-type": content_type, "upsert": "true"},
     )
+    clear_document_caches()
     return storage_path
 
 
 def download_bytes(storage_path: str) -> io.BytesIO:
     """Download an object from Supabase Storage strictly into an in-memory BytesIO buffer."""
-    client = get_client(get_active_token())
-    raw = client.storage.from_(BUCKET_NAME).download(storage_path)
+    raw = _cached_download_bytes(storage_path, _token_cache_key())
     buf = io.BytesIO(raw)
     buf.seek(0)
     return buf
 
 
 def fetch_documents(role_filter: str | None = None) -> list[dict[str, Any]]:
-    """Fetch documents visible to the active role (RLS enforced on DB + explicit filter fallback)."""
-    client = get_client(get_active_token())
-    res = client.table("documents").select("*").order("created_at", desc=True).execute()
-    rows = res.data or []
+    """Fetch documents visible to the active role (cached 30s, RLS-scoped by JWT)."""
+    rows = [dict(r) for r in _cached_fetch_documents(_token_cache_key())]
     if role_filter and role_filter != "Admin":
         rows = [r for r in rows if role_filter in (r.get("allowed_roles") or [])]
     return rows
 
 
 def insert_document(doc_record: dict[str, Any]) -> dict[str, Any]:
-    """Insert a document metadata row and return the created record."""
+    """Insert a document metadata row and invalidate the document registry cache."""
     client = get_client(get_active_token())
     res = client.table("documents").insert(doc_record).execute()
     if not res.data:
         raise RuntimeError("Failed to insert document metadata.")
+    clear_document_caches()
     return res.data[0]
 
 
@@ -221,6 +258,7 @@ def insert_chunks_batch(chunks: list[dict[str, Any]], batch_size: int = 25) -> i
         batch = chunks[idx : idx + batch_size]
         client.table("document_chunks").insert(batch).execute()
         inserted += len(batch)
+    _cached_fetch_document_chunks.clear()
     return inserted
 
 
@@ -312,13 +350,15 @@ def chat_tables_ready() -> bool:
         return False
 
 
-def fetch_chat_sessions(
+@_cache_data_safe(ttl=30)
+def _cached_fetch_chat_sessions(
     user_email: str,
     role_tier: str,
-    limit: int = 20,
+    limit: int,
+    token_key: str,
 ) -> list[dict[str, Any]]:
-    """Fetch chat sessions strictly scoped to (user_email, role_tier)."""
-    client = get_client(get_active_token())
+    token = None if token_key == "__anon__" else token_key
+    client = get_client(token)
     res = (
         client.table("chat_sessions")
         .select("*")
@@ -329,6 +369,37 @@ def fetch_chat_sessions(
         .execute()
     )
     return res.data or []
+
+
+@_cache_data_safe(ttl=30)
+def _cached_fetch_chat_messages(session_id: str, token_key: str) -> list[dict[str, Any]]:
+    token = None if token_key == "__anon__" else token_key
+    client = get_client(token)
+    res = (
+        client.table("chat_messages")
+        .select("*")
+        .eq("session_id", session_id)
+        .order("created_at", desc=False)
+        .execute()
+    )
+    return res.data or []
+
+
+def clear_chat_caches() -> None:
+    _cached_fetch_chat_sessions.clear()
+    _cached_fetch_chat_messages.clear()
+
+
+def fetch_chat_sessions(
+    user_email: str,
+    role_tier: str,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Fetch chat sessions strictly scoped to (user_email, role_tier) with 30s cache."""
+    return [
+        dict(r)
+        for r in _cached_fetch_chat_sessions(user_email, role_tier, limit, _token_cache_key())
+    ]
 
 
 def create_chat_session(
@@ -351,6 +422,7 @@ def create_chat_session(
     )
     if not res.data:
         raise RuntimeError("Failed to create chat session.")
+    clear_chat_caches()
     return res.data[0]
 
 
@@ -365,6 +437,7 @@ def update_chat_session_title(session_id: str, title: str) -> None:
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
     ).eq("id", session_id).execute()
+    clear_chat_caches()
 
 
 def touch_chat_session(session_id: str) -> None:
@@ -375,19 +448,12 @@ def touch_chat_session(session_id: str) -> None:
     client.table("chat_sessions").update(
         {"updated_at": datetime.now(timezone.utc).isoformat()}
     ).eq("id", session_id).execute()
+    _cached_fetch_chat_sessions.clear()
 
 
 def fetch_chat_messages(session_id: str, limit: int | None = None) -> list[dict[str, Any]]:
-    """Fetch chat messages for a session in chronological order."""
-    client = get_client(get_active_token())
-    query = (
-        client.table("chat_messages")
-        .select("*")
-        .eq("session_id", session_id)
-        .order("created_at", desc=False)
-    )
-    res = query.execute()
-    rows = res.data or []
+    """Fetch chat messages for a session in chronological order (30s cache)."""
+    rows = [dict(r) for r in _cached_fetch_chat_messages(session_id, _token_cache_key())]
     if limit is not None and limit > 0 and len(rows) > limit:
         return rows[-limit:]
     return rows
@@ -421,12 +487,14 @@ def insert_chat_message(
         .execute()
     )
     touch_chat_session(session_id)
+    clear_chat_caches()
     return res.data[0] if res.data else {}
 
 
-def fetch_document_chunks(document_id: str) -> list[dict[str, Any]]:
-    """Fetch chunks for a given document ordered by page/slide."""
-    client = get_client(get_active_token())
+@_cache_data_safe(ttl=30)
+def _cached_fetch_document_chunks(document_id: str, token_key: str) -> list[dict[str, Any]]:
+    token = None if token_key == "__anon__" else token_key
+    client = get_client(token)
     res = (
         client.table("document_chunks")
         .select("id, document_id, page_or_slide, section_tag, allowed_roles, content")
@@ -437,9 +505,15 @@ def fetch_document_chunks(document_id: str) -> list[dict[str, Any]]:
     return res.data or []
 
 
-def fetch_impact_alerts(status: str | None = None) -> list[dict[str, Any]]:
-    """Fetch Impact Radar alerts joined with trigger & affected doc titles."""
-    client = get_client(get_active_token())
+def fetch_document_chunks(document_id: str) -> list[dict[str, Any]]:
+    """Fetch chunks for a given document ordered by page/slide."""
+    return [dict(r) for r in _cached_fetch_document_chunks(document_id, _token_cache_key())]
+
+
+@_cache_data_safe(ttl=30)
+def _cached_fetch_impact_alerts(status: str | None, token_key: str) -> list[dict[str, Any]]:
+    token = None if token_key == "__anon__" else token_key
+    client = get_client(token)
     query = client.table("impact_alerts").select(
         "*, trigger_doc:documents!impact_alerts_trigger_doc_id_fkey(title, version), "
         "affected_doc:documents!impact_alerts_affected_doc_id_fkey(title, version, owner_name)"
@@ -450,10 +524,20 @@ def fetch_impact_alerts(status: str | None = None) -> list[dict[str, Any]]:
     return res.data or []
 
 
+def clear_alert_caches() -> None:
+    _cached_fetch_impact_alerts.clear()
+
+
+def fetch_impact_alerts(status: str | None = None) -> list[dict[str, Any]]:
+    """Fetch Impact Radar alerts joined with trigger & affected doc titles (30s cache)."""
+    return [dict(r) for r in _cached_fetch_impact_alerts(status, _token_cache_key())]
+
+
 def insert_impact_alert(alert: dict[str, Any]) -> dict[str, Any]:
     """Insert a new Impact Radar alert."""
     client = get_client(get_active_token())
     res = client.table("impact_alerts").insert(alert).execute()
+    clear_alert_caches()
     return res.data[0] if res.data else alert
 
 
@@ -474,14 +558,25 @@ def update_impact_alert(alert_id: str, status: str, reviewed_by: str) -> dict[st
         .eq("id", alert_id)
         .execute()
     )
+    clear_alert_caches()
     return res.data[0] if res.data else {}
 
 
-def fetch_schema_dictionaries(role_filter: str | None = None) -> list[dict[str, Any]]:
-    """Fetch SchemaLens dictionaries visible to the active role."""
-    client = get_client(get_active_token())
+@_cache_data_safe(ttl=30)
+def _cached_fetch_schema_dictionaries(token_key: str) -> list[dict[str, Any]]:
+    token = None if token_key == "__anon__" else token_key
+    client = get_client(token)
     res = client.table("schema_dictionaries").select("*").order("created_at", desc=True).execute()
-    rows = res.data or []
+    return res.data or []
+
+
+def clear_schema_caches() -> None:
+    _cached_fetch_schema_dictionaries.clear()
+
+
+def fetch_schema_dictionaries(role_filter: str | None = None) -> list[dict[str, Any]]:
+    """Fetch SchemaLens dictionaries visible to the active role (30s cache)."""
+    rows = [dict(r) for r in _cached_fetch_schema_dictionaries(_token_cache_key())]
     if role_filter and role_filter != "Admin":
         rows = [r for r in rows if role_filter in (r.get("allowed_roles") or [])]
     return rows
@@ -491,7 +586,20 @@ def insert_schema_dictionary(record: dict[str, Any]) -> dict[str, Any]:
     """Insert a parsed SchemaLens dictionary into Supabase."""
     client = get_client(get_active_token())
     res = client.table("schema_dictionaries").insert(record).execute()
+    clear_schema_caches()
     return res.data[0] if res.data else record
+
+
+@_cache_data_safe(ttl=30)
+def _cached_fetch_audit_logs(limit: int, token_key: str) -> list[dict[str, Any]]:
+    token = None if token_key == "__anon__" else token_key
+    client = get_client(token)
+    res = client.table("audit_logs").select("*").order("created_at", desc=True).limit(limit).execute()
+    return res.data or []
+
+
+def clear_audit_caches() -> None:
+    _cached_fetch_audit_logs.clear()
 
 
 def insert_audit_log(
@@ -517,13 +625,20 @@ def insert_audit_log(
                 "latency_ms": latency_ms,
             }
         ).execute()
+        clear_audit_caches()
     except Exception:
         # Never crash the primary user flow on audit write failure
         pass
 
 
 def fetch_audit_logs(limit: int = 50) -> list[dict[str, Any]]:
-    """Fetch recent zero-PII audit logs."""
-    client = get_client(get_active_token())
-    res = client.table("audit_logs").select("*").order("created_at", desc=True).limit(limit).execute()
-    return res.data or []
+    """Fetch recent zero-PII audit logs (30s cache)."""
+    return [dict(r) for r in _cached_fetch_audit_logs(limit, _token_cache_key())]
+
+
+# Convenience aliases
+list_documents = fetch_documents
+list_alerts = fetch_impact_alerts
+list_schemas = fetch_schema_dictionaries
+list_chat_sessions = fetch_chat_sessions
+list_audit_logs = fetch_audit_logs

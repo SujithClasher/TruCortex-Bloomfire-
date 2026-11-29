@@ -8,6 +8,7 @@ import streamlit as st
 
 from services import ai_client, impact_radar
 from services.supabase_client import fetch_impact_alerts
+from ui.styles import render_shimmer_skeleton_html, rerun_fragment
 
 
 def _severity_pill(severity: str) -> str:
@@ -26,8 +27,9 @@ def _status_pill(status: str) -> str:
     return '<span class="tc-pill tc-pill-amber">Pending Human Gate</span>'
 
 
-def render_radar_tab(active_role: str, user_email: str) -> None:
-    """Render View 2: Cross-Functional Impact & Conflict Radar."""
+@st.fragment
+def _render_radar_fragment(active_role: str, user_email: str) -> None:
+    """Isolated Impact Radar fragment — Confirm/Dismiss/Scan updates only this panel."""
     alerts = fetch_impact_alerts()
     pending_count = sum(1 for a in alerts if a.get("status") == "pending")
     confirmed_count = sum(1 for a in alerts if a.get("status") == "confirmed")
@@ -67,22 +69,31 @@ def render_radar_tab(active_role: str, user_email: str) -> None:
         with st.container(border=True):
             st.metric("Dismissed", dismissed_count)
     with k4:
-        if st.button(
+        scan_clicked = st.button(
             "Simulate CIR v5.0 Update",
             icon=":material/sync:",
             type="primary",
             width="stretch",
-        ):
-            if not ai_client.is_configured():
-                st.error("Synapse AI service is required to run live conflict detection.")
+        )
+
+    scan_slot = st.empty()
+    if scan_clicked:
+        if not ai_client.is_configured():
+            scan_slot.error("Synapse AI service is required to run live conflict detection.")
+        else:
+            scan_slot.markdown(
+                render_shimmer_skeleton_html(
+                    "Scanning Operations, Technical, and Sales documents for CIR v5.0 rule conflicts..."
+                ),
+                unsafe_allow_html=True,
+            )
+            created = impact_radar.simulate_cir_v5_scan(user_email, active_role)
+            scan_slot.empty()
+            if created:
+                st.success(f"Detected and flagged {len(created)} new cross-functional conflict(s)!")
+                rerun_fragment()
             else:
-                with st.spinner("Scanning linked Operations, Technical, and Sales documents for rule conflicts..."):
-                    created = impact_radar.simulate_cir_v5_scan(user_email, active_role)
-                if created:
-                    st.success(f"Detected and flagged {len(created)} new cross-functional conflict(s)!")
-                    st.rerun()
-                else:
-                    st.info("Scan complete — all detected conflicts for CIR v5.0 are already tracked below.")
+                st.info("Scan complete — all detected conflicts for CIR v5.0 are already tracked below.")
 
     # ── Filter Row ────────────────────────────────────────────────────────────
     status_filter = st.radio(
@@ -159,7 +170,7 @@ def render_radar_tab(active_role: str, user_email: str) -> None:
             ):
                 impact_radar.review_alert(alert["id"], "confirmed", user_email, active_role)
                 st.success(f"Assigned update task to {team} ({owner_label}).")
-                st.rerun()
+                rerun_fragment()
             if b2.button(
                 "Dismiss",
                 key=f"dismiss_{alert['id']}",
@@ -168,6 +179,11 @@ def render_radar_tab(active_role: str, user_email: str) -> None:
             ):
                 impact_radar.review_alert(alert["id"], "dismissed", user_email, active_role)
                 st.info("Alert dismissed and logged.")
-                st.rerun()
+                rerun_fragment()
         elif alert.get("reviewed_by"):
             st.caption(f"Human Gate reviewed by `{alert['reviewed_by']}`")
+
+
+def render_radar_tab(active_role: str, user_email: str) -> None:
+    """Render View 2: Cross-Functional Impact & Conflict Radar."""
+    _render_radar_fragment(active_role, user_email)
