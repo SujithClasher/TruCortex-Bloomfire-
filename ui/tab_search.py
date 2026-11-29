@@ -1123,6 +1123,9 @@ def _stream_and_persist_turn(
                         ),
                         unsafe_allow_html=True,
                     )
+                    # Clear the refused Tier-1 text before re-streaming Tier-2 answer
+                    # so the user never sees the stale "No approved document..." message.
+                    live_body_slot.empty()
                     fin_meta: dict[str, Any] = {}
                     with live_body_slot.container():
                         fin_streamed = st.write_stream(

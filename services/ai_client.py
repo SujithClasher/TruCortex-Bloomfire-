@@ -73,6 +73,14 @@ _FOLLOWUP_RE = re.compile(
 
 _SLIDE_REF_RE = re.compile(r"\b(?:slide|page)\s+(\d+)\b", re.IGNORECASE)
 
+# Queries that ask for general definitions/explanations — route Tier 2 directly when no strong KB hit
+_DEFINITIONAL_RE = re.compile(
+    r"^(?:what\s+(?:is|are|if|does|do|was|were|can|could)|"
+    r"how\s+(?:does|do|is|are|can|to)|"
+    r"(?:tell|explain|define|describe|overview|meaning|difference|compare|vs|versus)\b)",
+    re.IGNORECASE,
+)
+
 _FINANCE_DOMAIN_RE = re.compile(
     r"\b(?:"
     r"cibil|transunion|crif|experian|equifax|mfi|cmr|cir|bureau|credit\s+score|credit\s+report|"
@@ -577,14 +585,40 @@ def route_query_tier(
     history: list[dict[str, Any]] | None = None,
     raw_query: str | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
-    """Route a non-restricted query cleanly across Tier 1 (Internal KB), Tier 2 (Financial), or Tier 3 (Off-topic)."""
+    """Route a non-restricted query cleanly across Tier 1 (Internal KB), Tier 2 (Financial), or Tier 3 (Off-topic).
+
+    Routing logic:
+    - Tier 1 (Internal CIBIL KB): Strong KB chunk match exists AND query has sufficient
+      specificity (not a bare definitional question like "what is MFI").
+    - Tier 2 (General Financial Intelligence): Financial-domain query with no strong KB match,
+      OR a definitional/overview question about a financial topic.
+    - Tier 3 (Off-Topic Refusal): Non-business trivia only.
+    """
+    effective_q = (raw_query or query or "").strip()
     relevant = filter_relevant_chunks(query, chunks)
+
     if relevant:
-        return 1, relevant
-    if is_financial_domain_query(query) or (raw_query and is_financial_domain_query(raw_query)):
+        # Promote a strong-KB hit straight to Tier 1 only when the query is specific enough.
+        # Definitional / overview queries ("what is MFI", "what if JLG", "explain SHG") should
+        # be answered with full financial intelligence (Tier 2) even when a KB chunk matched,
+        # because the LLM will refuse if it cannot find the exact phrasing in the chunk text.
+        q_tokens = [
+            t for t in re.findall(r"[a-z0-9]+", (query or "").lower())
+            if len(t) >= 2 and t not in _STOPWORDS
+        ]
+        is_definitional = bool(_DEFINITIONAL_RE.match(effective_q)) and len(q_tokens) <= 3
+        top_sim = max(float(c.get("similarity", 0.0)) for c in relevant)
+
+        if not is_definitional or top_sim >= 0.68:
+            # Specific enough OR very high similarity → trust the KB chunks
+            return 1, relevant
+        # Definitional question with only moderate KB match → Tier 2 gives a better answer
+
+    q_fin = is_financial_domain_query(query) or (raw_query and is_financial_domain_query(raw_query))
+    if q_fin:
         return 2, []
     # Keep Tier 2 follow-ups ("How is it calculated?", "Give examples") in Tier 2
-    if _last_turn_was_financial(history) and _FOLLOWUP_RE.search((raw_query or query or "").strip()):
+    if _last_turn_was_financial(history) and _FOLLOWUP_RE.search(effective_q):
         return 2, []
     return 3, []
 
