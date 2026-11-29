@@ -14,21 +14,37 @@ from typing import Any
 
 from services.supabase_client import get_secret
 
-# Provider model mappings
+# Provider model mappings (ordered by preference; filtered dynamically against live Groq models)
 GROQ_FAST_CANDIDATES = (
     "llama-3.1-8b-instant",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
     "openai/gpt-oss-20b",
     "qwen/qwen3.8-27b",
+    "openai/gpt-oss-120b",
 )
 GROQ_PRIMARY_CANDIDATES = (
-    "meta-llama/llama-4-scout-17b-16e-instruct",
     "llama-3.3-70b-versatile",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "qwen/qwen3-32b",
     "openai/gpt-oss-120b",
     "qwen/qwen3.8-27b",
     "openai/gpt-oss-20b",
+    "llama-3.1-8b-instant",
 )
 
-_RESOLVED_GROQ_MODELS: dict[str, str] = {}
+_RESOLVED_GROQ_MODELS: dict[str, list[str]] = {}
+_AVAILABLE_GROQ_SET: set[str] | None = None
+
+_OBVIOUS_TRIVIA_RE = re.compile(
+    r"\b(?:"
+    r"recipe|recipes|pasta|pizza|biryani|cook|cooking|bake|baking|ingredient|cafeteria|menu|"
+    r"cricket|football|soccer|ipl|world\s+cup|tennis|basketball|match\s+score|"
+    r"movie|movies|film|cinema|netflix|actor|actress|celebrity|gossip|bollywood|hollywood|"
+    r"song|songs|lyrics|music|album|poem|poetry|haiku|story|stories|joke|jokes|riddle|"
+    r"horoscope|zodiac|astrology|weather\s+forecast|vacation|holiday\s+trip"
+    r")\b",
+    re.IGNORECASE,
+)
 
 REFUSAL_MESSAGE = (
     "No approved document in your access scope answers this question. "
@@ -124,31 +140,79 @@ def _get_groq_client():
     return Groq(api_key=key)
 
 
-def get_model_id(tier: str = "fast", provider: str | None = None) -> str:
-    """Resolve the best available Groq model ID for the requested tier."""
-    if tier in _RESOLVED_GROQ_MODELS:
-        return _RESOLVED_GROQ_MODELS[tier]
-    candidates = GROQ_PRIMARY_CANDIDATES if tier == "primary" else GROQ_FAST_CANDIDATES
-    try:
+try:
+    import streamlit as _st_mod
+
+    @_st_mod.cache_resource(show_spinner=False)
+    def _cached_groq_available_models() -> tuple[str, ...]:
         client = _get_groq_client()
-        available = {m.id for m in client.models.list().data}
-        for cand in candidates:
-            if cand in available:
-                _RESOLVED_GROQ_MODELS[tier] = cand
-                return cand
+        return tuple(sorted(m.id for m in client.models.list().data))
+
+except Exception:
+    _cached_groq_available_models = None  # type: ignore[assignment]
+
+
+def _get_available_groq_models() -> set[str]:
+    """Return active Groq model IDs once at startup (cached via @st.cache_resource)."""
+    global _AVAILABLE_GROQ_SET
+    if _AVAILABLE_GROQ_SET is not None:
+        return _AVAILABLE_GROQ_SET
+    try:
+        if _cached_groq_available_models is not None:
+            ids = set(_cached_groq_available_models())
+        else:
+            client = _get_groq_client()
+            ids = {m.id for m in client.models.list().data}
+        if ids:
+            _AVAILABLE_GROQ_SET = ids
+            return ids
     except Exception:
         pass
-    return candidates[0]
+    return set()
+
+
+def get_model_chain(tier: str = "fast") -> list[str]:
+    """Return ordered fallback chain of active Groq models for the requested tier."""
+    if tier in _RESOLVED_GROQ_MODELS and _RESOLVED_GROQ_MODELS[tier]:
+        return list(_RESOLVED_GROQ_MODELS[tier])
+    candidates = GROQ_PRIMARY_CANDIDATES if tier == "primary" else GROQ_FAST_CANDIDATES
+    available = _get_available_groq_models()
+    if available:
+        active_chain = [c for c in candidates if c in available]
+        if active_chain:
+            _RESOLVED_GROQ_MODELS[tier] = active_chain
+            return list(active_chain)
+    return list(candidates)
+
+
+def get_model_id(tier: str = "fast", provider: str | None = None) -> str:
+    """Resolve the best active Groq model ID for the requested tier."""
+    chain = get_model_chain(tier)
+    return chain[0]
 
 
 _resolve_model = get_model_id
 
 
 def _model_extra_kwargs(model_id: str) -> dict[str, Any]:
-    """Keep reasoning overhead minimal on gpt-oss models to respect tight token caps."""
+    """Keep reasoning overhead minimal on gpt-oss models to respect token caps."""
     if "gpt-oss" in model_id.lower():
         return {"reasoning_effort": "low"}
     return {}
+
+
+def _effective_max_tokens(model_id: str, max_tokens: int) -> int:
+    """Give reasoning models headroom so internal thoughts never truncate the answer."""
+    low = model_id.lower()
+    if "gpt-oss" in low or "qwen3" in low:
+        return max(max_tokens, int(round(max_tokens * 1.65)))
+    return max_tokens
+
+
+def _strip_reasoning_tags(text: str) -> str:
+    """Strip any <think>...</think> blocks emitted by reasoning models."""
+    cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL)
+    return cleaned.strip()
 
 
 def _invoke_groq(
@@ -159,38 +223,52 @@ def _invoke_groq(
     max_tokens: int,
     json_mode: bool,
 ) -> tuple[str, int, str]:
+    """Invoke Groq with automatic fallback across the active model chain on 400/404/429."""
     client = _get_groq_client()
-    model_id = get_model_id(tier, provider="groq")
-    extra = _model_extra_kwargs(model_id)
-    if json_mode:
+    chain = get_model_chain(tier)
+    last_exc: Exception | None = None
+
+    for model_id in chain:
+        extra = _model_extra_kwargs(model_id)
+        eff_max = _effective_max_tokens(model_id, max_tokens)
         try:
-            resp = client.chat.completions.create(
-                model=model_id,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                response_format={"type": "json_object"},
-                **extra,
-            )
-        except Exception:
-            resp = client.chat.completions.create(
-                model=model_id,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                **extra,
-            )
-    else:
-        resp = client.chat.completions.create(
-            model=model_id,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            **extra,
-        )
-    content = (resp.choices[0].message.content or "").strip()
-    tokens = int(getattr(getattr(resp, "usage", None), "total_tokens", 0) or 0)
-    return content, tokens, model_id
+            if json_mode:
+                try:
+                    resp = client.chat.completions.create(
+                        model=model_id,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=eff_max,
+                        response_format={"type": "json_object"},
+                        **extra,
+                    )
+                except Exception:
+                    resp = client.chat.completions.create(
+                        model=model_id,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=eff_max,
+                        **extra,
+                    )
+            else:
+                resp = client.chat.completions.create(
+                    model=model_id,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=eff_max,
+                    **extra,
+                )
+            content = _strip_reasoning_tags(resp.choices[0].message.content or "")
+            if not content:
+                last_exc = RuntimeError(f"Empty response from {model_id}")
+                continue
+            tokens = int(getattr(getattr(resp, "usage", None), "total_tokens", 0) or 0)
+            return content, tokens, model_id
+        except Exception as exc:
+            last_exc = exc
+            continue
+
+    raise RuntimeError(f"All Groq models in '{tier}' chain failed: {last_exc}")
 
 
 def _call_with_fallback(
@@ -313,12 +391,42 @@ def rewrite_followup_query(
         return _deterministic_followup_stitch(query, trimmed), 0
 
 
+def _classify_business_domain(query: str) -> bool:
+    """Lightweight fallback domain check for queries outside the fast regex."""
+    if not is_configured():
+        return False
+    try:
+        ans, _, _ = _invoke_groq(
+            tier="fast",
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Reply ONLY YES or NO. Is this question related to finance, credit bureaus, "
+                        "banking, RBI, lending, risk, data/SQL, analytics, or enterprise business?"
+                    ),
+                },
+                {"role": "user", "content": query[:240]},
+            ],
+            temperature=0.0,
+            max_tokens=8,
+            json_mode=False,
+        )
+        return ans.strip().upper().startswith("YES")
+    except Exception:
+        return True
+
+
 def is_financial_domain_query(query: str) -> bool:
-    """Return True when a query falls within credit bureau, banking, RBI, risk, lending, or analytics."""
+    """Return True when a query is finance/credit/banking/RBI/risk/analytics/business-related."""
     text = (query or "").strip()
     if not text:
         return False
-    return bool(_FINANCE_DOMAIN_RE.search(text))
+    if _FINANCE_DOMAIN_RE.search(text):
+        return True
+    if _OBVIOUS_TRIVIA_RE.search(text):
+        return False
+    return _classify_business_domain(text)
 
 
 def filter_relevant_chunks(
@@ -564,39 +672,68 @@ def _stream_groq(
     temperature: float = 0.05,
     max_tokens: int = 300,
 ) -> Iterator[str]:
+    """Stream tokens from Groq with automatic model-chain fallback if the stream errors or returns empty."""
     client = _get_groq_client()
-    model_id = get_model_id(tier, provider="groq")
-    extra = _model_extra_kwargs(model_id)
-    meta_out["model"] = model_id
-    try:
-        stream = client.chat.completions.create(
-            model=model_id,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            stream=True,
-            stream_options={"include_usage": True},
-            **extra,
-        )
-    except Exception:
-        stream = client.chat.completions.create(
-            model=model_id,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            stream=True,
-            **extra,
-        )
-    for event in stream:
-        usage = getattr(event, "usage", None)
-        if usage and getattr(usage, "total_tokens", None):
-            meta_out["tokens_used"] = int(usage.total_tokens)
-        choices = getattr(event, "choices", None) or []
-        if choices:
-            delta = getattr(choices[0], "delta", None)
-            text = getattr(delta, "content", None) if delta else None
-            if text:
-                yield text
+    chain = get_model_chain(tier)
+    last_exc: Exception | None = None
+
+    for model_id in chain:
+        extra = _model_extra_kwargs(model_id)
+        eff_max = _effective_max_tokens(model_id, max_tokens)
+        meta_out["model"] = model_id
+        emitted_any = False
+        in_think = False
+        try:
+            try:
+                stream = client.chat.completions.create(
+                    model=model_id,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=eff_max,
+                    stream=True,
+                    stream_options={"include_usage": True},
+                    **extra,
+                )
+            except Exception:
+                stream = client.chat.completions.create(
+                    model=model_id,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=eff_max,
+                    stream=True,
+                    **extra,
+                )
+            for event in stream:
+                usage = getattr(event, "usage", None)
+                if usage and getattr(usage, "total_tokens", None):
+                    meta_out["tokens_used"] = int(usage.total_tokens)
+                choices = getattr(event, "choices", None) or []
+                if choices:
+                    delta = getattr(choices[0], "delta", None)
+                    text = getattr(delta, "content", None) if delta else None
+                    if text:
+                        # Filter <think>...</think> if emitted by reasoning models
+                        if "<think>" in text:
+                            in_think = True
+                        if in_think:
+                            if "</think>" in text:
+                                in_think = False
+                                text = text.split("</think>", 1)[1]
+                            else:
+                                continue
+                        if text:
+                            emitted_any = True
+                            yield text
+            if emitted_any:
+                return
+            last_exc = RuntimeError(f"Stream from {model_id} produced no content")
+        except Exception as exc:
+            if emitted_any:
+                raise
+            last_exc = exc
+            continue
+
+    raise RuntimeError(f"All Groq models in '{tier}' stream chain failed: {last_exc}")
 
 
 def _build_financial_messages(
@@ -674,12 +811,14 @@ def stream_financial_answer(
     meta["provider_used"] = "Groq"
     meta["cached"] = False
 
-    for tok in _stream_groq(messages, meta, tier="primary", temperature=0.2, max_tokens=450):
+    for tok in _stream_groq(messages, meta, tier="primary", temperature=0.2, max_tokens=700):
         collected.append(tok)
         yield tok
 
     latency_ms = int((time.perf_counter() - t0) * 1000)
-    answer = "".join(collected).strip() or OFF_TOPIC_REFUSAL_MESSAGE
+    answer = "".join(collected).strip()
+    if not answer:
+        raise RuntimeError("Groq streaming completed with an empty financial answer.")
     if not meta.get("tokens_used"):
         prompt_chars = sum(len(m["content"]) for m in messages)
         meta["tokens_used"] = max(1, (prompt_chars + len(answer)) // 4)
@@ -735,7 +874,7 @@ def answer_general_financial(
         tier="primary",
         messages=messages,
         temperature=0.2,
-        max_tokens=450,
+        max_tokens=700,
         json_mode=False,
     )
     latency_ms = int((time.perf_counter() - t0) * 1000)

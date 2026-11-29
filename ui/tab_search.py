@@ -255,10 +255,18 @@ def _render_ai_usage_bar_html(
 
 
 def _stylize_inline_citations(md_text: str) -> str:
-    """Normalize bullets/spacing and turn [1], [2] markers into soft teal citation chips."""
-    text = (md_text or "").replace("\r\n", "\n").strip()
-    # Convert literal unicode bullet lines (e.g. '  • **CMR-1...**') into proper Markdown sub-bullets
+    """Normalize Markdown bullets, bold spans, and tables, and stylize [1], [2] citation chips."""
+    text = (md_text or "").replace("\r\n", "\n")
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    # Expand inline unicode bullets collapsed on one line onto separate Markdown lines
+    text = re.sub(r"(?<=[^\n])\s+•\s+", "\n- ", text)
+    # Convert line-leading unicode bullets (e.g. '  • **CMR-1...**') into proper Markdown lists
     text = re.sub(r"(?m)^(\s*)•\s+", lambda m: ("  - " if len(m.group(1)) > 0 else "- "), text)
+    # Remove stray whitespace inside **bold** markers so Markdown never leaves raw asterisks
+    text = re.sub(r"\*\*\s+([^\*\n]+?)\s*\*\*", r"**\1**", text)
+    text = re.sub(r"\*\*([^\*\n]+?)\s+\*\*", r"**\1**", text)
+    # Ensure a blank line before a list or Markdown table so CommonMark parses them properly
+    text = re.sub(r"(?m)([^\n])\n(- |\* |\d+\. |\|)", r"\1\n\n\2", text)
     return re.sub(
         r"\[(\d+)\]",
         r'<span class="tc-cite-chip">[\1]</span>',
@@ -343,7 +351,7 @@ def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
         footer_parts = [approval_label]
     elif conf == "General Financial":
         badge_cls = "tc-pill-amber"
-        approval_label = "General Financial Intelligence · Not from Internal CIBIL Docs"
+        approval_label = "General Financial Intelligence · Verify Against Internal CIBIL Policy"
         footer_parts = ["General Financial Intelligence", provider_used]
     elif all_approved:
         badge_cls = "tc-pill-green"
@@ -587,12 +595,12 @@ def _stream_and_persist_turn(
 
     stream_meta: dict[str, Any] = {}
     is_tier2 = route_tier == 2
-    tier2_pill_html = '<span class="tc-pill tc-pill-amber" style="margin:0;">General Financial Intelligence · Not from Internal CIBIL Docs</span>'
+    tier2_pill_html = '<span class="tc-pill tc-pill-amber" style="margin:0;">General Financial Intelligence · Verify Against Internal CIBIL Policy</span>'
     tier1_pill_html = '<span class="tc-pill tc-pill-green" style="margin:0;">Owner Approved · Internal CIBIL KB</span>'
     oos_pill_html = '<span class="tc-pill tc-pill-navy" style="margin:0;">Out of Scope</span>'
     stream_pill = tier2_pill_html if is_tier2 else tier1_pill_html
     stream_model_tier = "primary" if is_tier2 else "fast"
-    stream_out_cap = 450 if is_tier2 else 300
+    stream_out_cap = 700 if is_tier2 else 300
 
     def _header_markup(pill_html: str) -> str:
         return (
@@ -628,26 +636,30 @@ def _stream_and_persist_turn(
             unsafe_allow_html=True,
         )
         live_body_slot = st.empty()
-        with live_body_slot.container():
-            if is_tier2:
-                raw_streamed = st.write_stream(
-                    ai_client.stream_financial_answer(
-                        search_query,
-                        history=history,
-                        user_role=active_role,
-                        meta_out=stream_meta,
+        try:
+            with live_body_slot.container():
+                if is_tier2:
+                    raw_streamed = st.write_stream(
+                        ai_client.stream_financial_answer(
+                            search_query,
+                            history=history,
+                            user_role=active_role,
+                            meta_out=stream_meta,
+                        )
                     )
-                )
-            else:
-                raw_streamed = st.write_stream(
-                    ai_client.stream_answer(
-                        search_query,
-                        relevant_chunks,
-                        history=history,
-                        user_role=active_role,
-                        meta_out=stream_meta,
+                else:
+                    raw_streamed = st.write_stream(
+                        ai_client.stream_answer(
+                            search_query,
+                            relevant_chunks,
+                            history=history,
+                            user_role=active_role,
+                            meta_out=stream_meta,
+                        )
                     )
-                )
+        except Exception as exc:
+            st.error(f"Synapse AI (Groq) failed to generate a response: {exc}")
+            return
 
         if is_tier2:
             finalized = stream_meta.get("cached_result") or stream_meta.get("finalized_result") or {
@@ -685,7 +697,7 @@ def _stream_and_persist_turn(
                         _render_ai_usage_bar_html(
                             streaming=True,
                             model_hint=ai_client.get_model_id("primary"),
-                            out_cap=450,
+                            out_cap=700,
                         ),
                         unsafe_allow_html=True,
                     )

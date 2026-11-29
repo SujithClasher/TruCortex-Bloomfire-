@@ -282,7 +282,11 @@ class TestRAGAccuracyLive(unittest.TestCase):
         )
 
         # Path 2: Tier 2 (General Financial Intelligence) -> No hallucinated citations
-        for fin_q in ("What is MFI Score?", "Explain DPD and NPA in credit reports"):
+        for fin_q in (
+            "What is MFI Score?",
+            "Explain DPD and NPA in credit reports",
+            "Explain FOIR and LTV in loan underwriting",
+        ):
             t2_out, t2_res = self._run_as_role("Sales", fin_q)
             self.assertEqual(t2_out, "GENERAL_FINANCIAL", f"Expected Tier 2 for '{fin_q}', got {t2_out}")
             self.assertIsNotNone(t2_res)
