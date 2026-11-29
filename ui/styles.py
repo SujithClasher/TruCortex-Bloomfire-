@@ -70,20 +70,30 @@ h3, h4, .tc-card-title {
     background: #94A3B8;
 }
 
-/* Hide default Streamlit chrome, Running... widget, and stale fade flicker */
-#MainMenu {visibility: hidden;}
+/* Hide default Streamlit chrome, Running... widget, and stale fade flicker
+   while keeping the top-left sidebar expand button (`>>`) visible when collapsed */
+#MainMenu,
+[data-testid="stMainMenu"] {visibility: hidden;}
 footer {visibility: hidden;}
 [data-testid="stDecoration"] {display: none;}
 [data-testid="stDeployButton"] {display: none;}
-[data-testid="stToolbar"] {visibility: hidden; height: 0;}
+[data-testid="stToolbarActions"] {display: none;}
 [data-testid="stStatusWidget"] {visibility: hidden;}
+[data-testid="stExpandSidebarButton"],
+[data-testid="stSidebarCollapsedControl"],
+[data-testid="collapsedControl"] {
+    visibility: visible !important;
+    display: flex !important;
+    opacity: 1 !important;
+    color: #063B5C !important;
+}
 [data-stale="true"] {
     opacity: 1 !important;
     transition: opacity 0.15s ease;
 }
 header[data-testid="stHeader"] {
     background: transparent;
-    height: 2.2rem;
+    height: 2.5rem;
 }
 
 .block-container {
