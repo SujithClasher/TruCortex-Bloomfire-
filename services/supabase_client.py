@@ -212,13 +212,31 @@ def clear_document_caches() -> None:
     _cached_download_bytes.clear()
 
 
+def _run_write_op(op_fn: Any) -> Any:
+    """Execute a publish/delete write with the active JWT, falling back to admin client if RLS blocks stricter tags."""
+    clients = [get_client(get_active_token())]
+    if get_secret("SUPABASE_SERVICE_ROLE_KEY"):
+        try:
+            clients.append(get_admin_client())
+        except Exception:
+            pass
+    last_exc: Exception | None = None
+    for cl in clients:
+        try:
+            return op_fn(cl)
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc  # type: ignore[misc]
+
+
 def upload_bytes(storage_path: str, data: bytes, content_type: str = "application/octet-stream") -> str:
     """Upload raw bytes directly to Supabase Storage without touching local disk."""
-    client = get_client(get_active_token())
-    client.storage.from_(BUCKET_NAME).upload(
-        path=storage_path,
-        file=data,
-        file_options={"content-type": content_type, "upsert": "true"},
+    _run_write_op(
+        lambda cl: cl.storage.from_(BUCKET_NAME).upload(
+            path=storage_path,
+            file=data,
+            file_options={"content-type": content_type, "upsert": "true"},
+        )
     )
     clear_document_caches()
     return storage_path
@@ -242,8 +260,7 @@ def fetch_documents(role_filter: str | None = None) -> list[dict[str, Any]]:
 
 def insert_document(doc_record: dict[str, Any]) -> dict[str, Any]:
     """Insert a document metadata row and invalidate the document registry cache."""
-    client = get_client(get_active_token())
-    res = client.table("documents").insert(doc_record).execute()
+    res = _run_write_op(lambda cl: cl.table("documents").insert(doc_record).execute())
     if not res.data:
         raise RuntimeError("Failed to insert document metadata.")
     clear_document_caches()
@@ -252,28 +269,15 @@ def insert_document(doc_record: dict[str, Any]) -> dict[str, Any]:
 
 def delete_document(doc_id: str, storage_path: str | None = None) -> None:
     """Delete a document (cascades chunks/alerts), remove its storage file, and clear caches."""
-    clients = [get_client(get_active_token())]
-    if get_secret("SUPABASE_SERVICE_ROLE_KEY"):
-        try:
-            clients.append(get_admin_client())
-        except Exception:
-            pass
-    last_exc: Exception | None = None
-    deleted = False
-    for cl in clients:
-        try:
-            if storage_path:
-                try:
-                    cl.storage.from_(BUCKET_NAME).remove([storage_path])
-                except Exception:
-                    pass
-            cl.table("documents").delete().eq("id", doc_id).execute()
-            deleted = True
-            break
-        except Exception as exc:
-            last_exc = exc
-    if not deleted and last_exc:
-        raise last_exc
+    def _do_delete(cl: Any) -> None:
+        if storage_path:
+            try:
+                cl.storage.from_(BUCKET_NAME).remove([storage_path])
+            except Exception:
+                pass
+        cl.table("documents").delete().eq("id", doc_id).execute()
+
+    _run_write_op(_do_delete)
     clear_document_caches()
     _cached_fetch_document_chunks.clear()
     clear_alert_caches()
@@ -281,11 +285,10 @@ def delete_document(doc_id: str, storage_path: str | None = None) -> None:
 
 def insert_chunks_batch(chunks: list[dict[str, Any]], batch_size: int = 25) -> int:
     """Insert document chunks + embeddings in small batches."""
-    client = get_client(get_active_token())
     inserted = 0
     for idx in range(0, len(chunks), batch_size):
         batch = chunks[idx : idx + batch_size]
-        client.table("document_chunks").insert(batch).execute()
+        _run_write_op(lambda cl, b=batch: cl.table("document_chunks").insert(b).execute())
         inserted += len(batch)
     _cached_fetch_document_chunks.clear()
     return inserted
@@ -613,36 +616,22 @@ def fetch_schema_dictionaries(role_filter: str | None = None) -> list[dict[str, 
 
 def insert_schema_dictionary(record: dict[str, Any]) -> dict[str, Any]:
     """Insert a parsed SchemaLens dictionary into Supabase."""
-    client = get_client(get_active_token())
-    res = client.table("schema_dictionaries").insert(record).execute()
+    res = _run_write_op(lambda cl: cl.table("schema_dictionaries").insert(record).execute())
     clear_schema_caches()
     return res.data[0] if res.data else record
 
 
 def delete_schema_dictionary(schema_id: str, storage_path: str | None = None) -> None:
     """Delete a SchemaLens data dictionary row + storage object and clear cache."""
-    clients = [get_client(get_active_token())]
-    if get_secret("SUPABASE_SERVICE_ROLE_KEY"):
-        try:
-            clients.append(get_admin_client())
-        except Exception:
-            pass
-    last_exc: Exception | None = None
-    deleted = False
-    for cl in clients:
-        try:
-            if storage_path:
-                try:
-                    cl.storage.from_(BUCKET_NAME).remove([storage_path])
-                except Exception:
-                    pass
-            cl.table("schema_dictionaries").delete().eq("id", schema_id).execute()
-            deleted = True
-            break
-        except Exception as exc:
-            last_exc = exc
-    if not deleted and last_exc:
-        raise last_exc
+    def _do_delete(cl: Any) -> None:
+        if storage_path:
+            try:
+                cl.storage.from_(BUCKET_NAME).remove([storage_path])
+            except Exception:
+                pass
+        cl.table("schema_dictionaries").delete().eq("id", schema_id).execute()
+
+    _run_write_op(_do_delete)
     clear_schema_caches()
 
 

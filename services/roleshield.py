@@ -26,9 +26,21 @@ def detect_section_tag(text: str) -> str:
     """Detect the strictest RoleShield tag present in a slide, page, or section."""
     if not text:
         return "GENERAL"
+    # Skip cover-page/TOC legend lines mentioning [GENERAL]/(GENERAL) alongside restricted tags
+    filtered_lines = [
+        ln
+        for ln in text.splitlines()
+        if not (
+            re.search(r"[\[(]GENERAL[\])]", ln, re.IGNORECASE)
+            and any(p.search(ln) for p, _ in TAG_PATTERNS)
+        )
+    ]
+    scan_text = "\n".join(filtered_lines)
+    if not scan_text.strip():
+        return "GENERAL"
     found: list[str] = []
     for pattern, tag in TAG_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(scan_text):
             found.append(tag)
     if not found:
         return "GENERAL"
@@ -281,7 +293,7 @@ def inspect_docx_blocks(docx_bytes: io.BytesIO, active_role: str) -> list[dict[s
             detected = detect_section_tag(text)
             if detected != "GENERAL":
                 current_tag = detected
-            elif is_heading:
+            elif is_heading or re.search(r"\[GENERAL\]", text, re.IGNORECASE):
                 current_tag = "GENERAL"
 
             tag_to_check = detected if detected != "GENERAL" else current_tag
@@ -419,7 +431,7 @@ def build_role_safe_docx(docx_bytes: io.BytesIO, active_role: str) -> tuple[io.B
             detected = detect_section_tag(text)
             if detected != "GENERAL":
                 current_tag = detected
-            elif is_heading:
+            elif is_heading or re.search(r"\[GENERAL\]", text, re.IGNORECASE):
                 current_tag = "GENERAL"
             tag_to_check = detected if detected != "GENERAL" else current_tag
             if not is_role_allowed(tag_to_check, active_role):

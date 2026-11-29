@@ -20,6 +20,15 @@ from services.supabase_client import (
 )
 
 
+def _locate_header_index(rows: list[tuple[Any, ...]], required_col: str) -> int:
+    """Find the header row index (scanning top rows so optional title banners are skipped)."""
+    for idx, row in enumerate(rows[:6]):
+        lowered = {str(h or "").strip().lower() for h in row}
+        if required_col in lowered:
+            return idx
+    return 0
+
+
 def parse_excel_dictionary(file_bytes: bytes) -> dict[str, Any]:
     """Parse Tables_Columns and Relationships sheets from an owner-approved Excel Data Dictionary."""
     import openpyxl
@@ -39,8 +48,9 @@ def parse_excel_dictionary(file_bytes: bytes) -> dict[str, Any]:
         ws_tc = wb[tc_sheet_name]
         rows_tc = list(ws_tc.iter_rows(values_only=True))
         if rows_tc:
-            headers = [str(h or "").strip().lower() for h in rows_tc[0]]
-            for row in rows_tc[1:]:
+            hdr_idx = _locate_header_index(rows_tc, "table_name")
+            headers = [str(h or "").strip().lower() for h in rows_tc[hdr_idx]]
+            for row in rows_tc[hdr_idx + 1 :]:
                 if not any(row):
                     continue
                 rec = {headers[i]: str(row[i] or "").strip() for i in range(min(len(headers), len(row)))}
@@ -61,8 +71,9 @@ def parse_excel_dictionary(file_bytes: bytes) -> dict[str, Any]:
         ws_rel = wb[rel_sheet_name]
         rows_rel = list(ws_rel.iter_rows(values_only=True))
         if rows_rel:
-            headers_r = [str(h or "").strip().lower() for h in rows_rel[0]]
-            for row in rows_rel[1:]:
+            hdr_r_idx = _locate_header_index(rows_rel, "from_table")
+            headers_r = [str(h or "").strip().lower() for h in rows_rel[hdr_r_idx]]
+            for row in rows_rel[hdr_r_idx + 1 :]:
                 if not any(row):
                     continue
                 rec = {headers_r[i]: str(row[i] or "").strip() for i in range(min(len(headers_r), len(row)))}
