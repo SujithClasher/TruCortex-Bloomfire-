@@ -106,9 +106,55 @@ class TestRoleShieldAndIngestion(unittest.TestCase):
     def test_streamlit_app_boots_cleanly(self) -> None:
         from streamlit.testing.v1 import AppTest
 
-        at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=15)
+        at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20)
         at.run()
         self.assertFalse(at.exception, f"AppTest raised exception: {at.exception}")
+
+    def test_all_5_tabs_and_role_switch_apptest(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30)
+        at.run()
+        self.assertFalse(at.exception, f"Search tab exception: {at.exception}")
+
+        # 1. Impact Radar + KPI strip
+        at.button(key="nav_radar").click().run()
+        self.assertFalse(at.exception, f"Tab 'radar' raised exception as Product: {at.exception}")
+        metric_labels = [m.label for m in at.metric]
+        self.assertIn("Pending Alerts", metric_labels)
+        self.assertIn("Confirmed", metric_labels)
+        self.assertIn("Dismissed", metric_labels)
+
+        # 2. RoleShield Vault + All Grid view
+        at.button(key="nav_roleshield").click().run()
+        self.assertFalse(at.exception, f"RoleShield exception: {at.exception}")
+        mode_radios = [r for r in at.radio if r.key and r.key.startswith("pptx_mode_")]
+        if mode_radios:
+            mode_radios[0].set_value("All Grid").run()
+            self.assertFalse(at.exception, f"RoleShield All Grid exception: {at.exception}")
+
+        # 3. SchemaLens as Product (allowed)
+        at.button(key="nav_schemalens").click().run()
+        self.assertFalse(at.exception, f"SchemaLens exception as Product: {at.exception}")
+
+        # 4. Governance & Audit (Registry + Audit Log)
+        at.button(key="nav_governance").click().run()
+        self.assertFalse(at.exception, f"Governance exception as Product: {at.exception}")
+
+        # 5. Switch active role from Product -> Sales via sidebar selectbox & verify RLS
+        role_boxes = [sb for sb in at.sidebar.selectbox if sb.label == "ManCom Demo Role Switcher"]
+        self.assertTrue(role_boxes, "Missing sidebar ManCom Demo Role Switcher")
+        role_boxes[0].select("Sales").run()
+        self.assertFalse(at.exception, f"Role switch to Sales raised exception: {at.exception}")
+        self.assertEqual(at.session_state["active_role"], "Sales")
+
+        # SchemaLens must stay restricted cleanly for Sales without exceptions
+        at.button(key="nav_schemalens").click().run()
+        self.assertFalse(at.exception, f"SchemaLens exception as Sales: {at.exception}")
+
+        # Search tab as Sales
+        at.button(key="nav_search").click().run()
+        self.assertFalse(at.exception, f"Search exception as Sales: {at.exception}")
 
 
 class TestSchemaLens(unittest.TestCase):

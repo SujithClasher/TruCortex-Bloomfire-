@@ -20,7 +20,7 @@ def _severity_pill(severity: str) -> str:
 
 def _status_pill(status: str) -> str:
     if status == "confirmed":
-        return '<span class="tc-pill tc-pill-green">Confirmed & Assigned</span>'
+        return '<span class="tc-pill tc-pill-green">Confirmed &amp; Assigned</span>'
     if status == "dismissed":
         return '<span class="tc-pill tc-pill-navy">Dismissed</span>'
     return '<span class="tc-pill tc-pill-amber">Pending Human Gate</span>'
@@ -30,7 +30,10 @@ def render_radar_tab(active_role: str, user_email: str) -> None:
     """Render View 2: Cross-Functional Impact & Conflict Radar."""
     alerts = fetch_impact_alerts()
     pending_count = sum(1 for a in alerts if a.get("status") == "pending")
+    confirmed_count = sum(1 for a in alerts if a.get("status") == "confirmed")
+    dismissed_count = sum(1 for a in alerts if a.get("status") == "dismissed")
 
+    # ── Dark-Navy Trigger Banner ──────────────────────────────────────────────
     st.markdown(
         f"""
         <div class="tc-radar-banner">
@@ -52,10 +55,20 @@ def render_radar_tab(active_role: str, user_email: str) -> None:
         unsafe_allow_html=True,
     )
 
-    ctrl1, ctrl2 = st.columns([2, 3], gap="medium")
-    with ctrl1:
+    # ── 3-Column KPI Strip + Right-Aligned Simulate Button ────────────────────
+    k1, k2, k3, k4 = st.columns([1, 1, 1, 1.8], gap="medium", vertical_alignment="center")
+    with k1:
+        with st.container(border=True):
+            st.metric("Pending Alerts", pending_count)
+    with k2:
+        with st.container(border=True):
+            st.metric("Confirmed", confirmed_count)
+    with k3:
+        with st.container(border=True):
+            st.metric("Dismissed", dismissed_count)
+    with k4:
         if st.button(
-            "Simulate CIR v5.0 Update Scan",
+            "Simulate CIR v5.0 Update",
             icon=":material/sync:",
             type="primary",
             width="stretch",
@@ -71,13 +84,13 @@ def render_radar_tab(active_role: str, user_email: str) -> None:
                 else:
                     st.info("Scan complete — all detected conflicts for CIR v5.0 are already tracked below.")
 
-    with ctrl2:
-        status_filter = st.radio(
-            "Filter alerts",
-            ["Pending", "Confirmed", "Dismissed", "All"],
-            horizontal=True,
-            label_visibility="collapsed",
-        )
+    # ── Filter Row ────────────────────────────────────────────────────────────
+    status_filter = st.radio(
+        "Filter alerts",
+        ["Pending", "Confirmed", "Dismissed", "All"],
+        horizontal=True,
+        label_visibility="collapsed",
+    )
 
     filtered = alerts
     if status_filter != "All":
@@ -88,6 +101,7 @@ def render_radar_tab(active_role: str, user_email: str) -> None:
         st.info(f"No {status_filter.lower()} Impact Radar alerts found.")
         return
 
+    # ── Alert Cards with Equal-Height 2-Column Old vs New Clause Comparison ───
     for alert in filtered:
         trig = alert.get("trigger_doc") or {}
         aff = alert.get("affected_doc") or {}
@@ -100,32 +114,33 @@ def render_radar_tab(active_role: str, user_email: str) -> None:
             f"""
             <div class="tc-card">
                 <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-                    <div>
-                        <span class="tc-pill tc-pill-navy">Team: {html.escape(team)}</span>
+                    <div style="font-size: 1rem; font-weight: 700; color: #063B5C;">
+                        <span class="tc-pill tc-pill-navy">{html.escape(team)}</span>
+                        {html.escape(aff_label)}
+                    </div>
+                    <div style="display:flex; align-items:center; gap:4px; flex-wrap:wrap;">
                         {_severity_pill(alert.get("severity", "Review Needed"))}
                         {_status_pill(alert.get("status", "pending"))}
                     </div>
-                    <div style="font-size: 0.82rem; color: #475569;">
-                        Owner: <strong>{html.escape(str(owner_label))}</strong>
-                    </div>
                 </div>
-                <h4 style="margin: 10px 0 4px 0; color: #063B5C;">
-                    {html.escape(aff_label)}
-                    <span style="font-weight: 400; color: #64748B; font-size: 0.9rem;">
-                        ← impacted by {html.escape(trig_label)}
-                    </span>
-                </h4>
-                <p style="margin: 4px 0 8px 0; color: #1E3A4C;">
+                <div style="font-size: 0.82rem; color: #64748B; margin-top: 4px;">
+                    Impacted by <strong>{html.escape(trig_label)}</strong> · Owner: <strong>{html.escape(str(owner_label))}</strong>
+                </div>
+                <p style="margin: 8px 0 4px 0; color: #1E3A4C; font-size: 0.92rem;">
                     {html.escape(alert.get("ai_summary", ""))}
                 </p>
-                <div class="tc-diff-box">
-                    <div style="margin-bottom: 6px;">
-                        <strong style="color: #B42318;">Existing Document Clause:</strong>
-                        <span>"{html.escape(alert.get("old_excerpt", ""))}"</span>
+                <div class="tc-radar-diff-grid">
+                    <div class="tc-diff-box">
+                        <strong style="color: #B42318; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em;">
+                            Old Clause (Existing Document)
+                        </strong><br/>
+                        <span style="display:inline-block; margin-top:4px;">"{html.escape(alert.get("old_excerpt", ""))}"</span>
                     </div>
-                    <div>
-                        <strong style="color: #0E6F3C;">New Spec Clause:</strong>
-                        <span>"{html.escape(alert.get("new_excerpt", ""))}"</span>
+                    <div class="tc-diff-box-new">
+                        <strong style="color: #0E6F3C; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em;">
+                            New Clause ({html.escape(trig_label)})
+                        </strong><br/>
+                        <span style="display:inline-block; margin-top:4px;">"{html.escape(alert.get("new_excerpt", ""))}"</span>
                     </div>
                 </div>
             </div>
@@ -134,9 +149,9 @@ def render_radar_tab(active_role: str, user_email: str) -> None:
         )
 
         if alert.get("status") == "pending":
-            b1, b2, _spacer = st.columns([1.2, 1.0, 3.8])
+            b1, b2, _spacer = st.columns([1.3, 1.0, 3.7])
             if b1.button(
-                "Confirm",
+                "Confirm & Assign",
                 key=f"confirm_{alert['id']}",
                 icon=":material/check_circle:",
                 type="primary",

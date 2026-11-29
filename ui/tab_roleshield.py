@@ -66,7 +66,7 @@ def _render_pptx_live_viewer(doc: dict, active_role: str, user_email: str) -> No
     with m4:
         st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
         clicked = st.download_button(
-            label=f"Download Role-Safe PPTX ({active_role})",
+            label="Download Role-Safe Deck (.pptx)",
             icon=":material/download:",
             data=safe_pptx_buf.getvalue(),
             file_name=f"{doc['title'].replace(' ', '_')}_{active_role}_SAFE.pptx",
@@ -82,6 +82,10 @@ def _render_pptx_live_viewer(doc: dict, active_role: str, user_email: str) -> No
                 masked_input=doc["title"],
                 details=f"Downloaded role-safe PPTX; stripped slides: {hidden_slides}",
             )
+        st.caption(
+            f"Role-safe deck: **{visible_count}** of **{total_slides}** slides included"
+            f" · **{len(hidden_slides)}** restricted slide(s) stripped for `{active_role}`."
+        )
 
     if not slides_info:
         st.info("No slides found in this presentation.")
@@ -209,41 +213,42 @@ def _render_pptx_live_viewer(doc: dict, active_role: str, user_email: str) -> No
                     st.rerun()
         return
 
-    # Grid Overview Mode
-    grid_cols = st.columns(4)
-    for idx, s in enumerate(slides_info):
-        col = grid_cols[idx % 4]
-        tag = s["section_tag"]
-        if not s["allowed"]:
-            card_cls = "tc-slide-hidden"
-            badge = f'<span class="tc-pill tc-pill-red">Hidden Live · [{html.escape(tag)}]</span>'
-            body_html = (
-                f"<div style='font-size:0.8rem; margin-top:6px;'>{svg_icon('lock', 13, '#991B1B')}Restricted to "
-                f"{html.escape(', '.join(s['allowed_roles']))}.</div>"
-            )
-        elif tag != "GENERAL":
-            card_cls = "tc-slide-restricted-ok"
-            badge = f'<span class="tc-pill tc-pill-amber">Authorized · [{html.escape(tag)}]</span>'
-            body_html = f"<div style='font-size:0.8rem; color:#475569; margin-top:6px;'>{html.escape(s['preview'])}</div>"
-        else:
-            card_cls = "tc-slide-general"
-            badge = '<span class="tc-pill tc-pill-teal">GENERAL</span>'
-            body_html = f"<div style='font-size:0.8rem; color:#334155; margin-top:6px;'>{html.escape(s['preview'])}</div>"
+    # Grid Overview Mode (4-column equal-height rows)
+    for row_start in range(0, len(slides_info), 4):
+        grid_cols = st.columns(4, gap="medium")
+        for col_idx, s in enumerate(slides_info[row_start : row_start + 4]):
+            col = grid_cols[col_idx]
+            tag = s["section_tag"]
+            if not s["allowed"]:
+                card_cls = "tc-slide-hidden"
+                badge = f'<span class="tc-pill tc-pill-red">Hidden Live · RoleShield ([{html.escape(tag)}])</span>'
+                body_html = (
+                    f"<div style='font-size:0.8rem; margin-top:6px;'>{svg_icon('lock', 13, '#991B1B')}Restricted to "
+                    f"{html.escape(', '.join(s['allowed_roles']))}.</div>"
+                )
+            elif tag != "GENERAL":
+                card_cls = "tc-slide-restricted-ok"
+                badge = f'<span class="tc-pill tc-pill-amber">Authorized Only · [{html.escape(tag)}]</span>'
+                body_html = f"<div style='font-size:0.8rem; color:#475569; margin-top:6px;'>{html.escape(s['preview'])}</div>"
+            else:
+                card_cls = "tc-slide-general"
+                badge = '<span class="tc-pill tc-pill-teal">Allowed</span>'
+                body_html = f"<div style='font-size:0.8rem; color:#334155; margin-top:6px;'>{html.escape(s['preview'])}</div>"
 
-        with col:
-            st.markdown(
-                f"""
-                <div class="tc-slide-card {card_cls}">
-                    <div>
-                        <div style="font-size:0.74rem; font-weight:700; opacity:0.8;">SLIDE {s['slide_num']}</div>
-                        <div style="font-weight:700; font-size:0.9rem; margin-top:3px; color:#063B5C;">{html.escape(s['title'])}</div>
-                        {body_html}
+            with col:
+                st.markdown(
+                    f"""
+                    <div class="tc-slide-card {card_cls}">
+                        <div>
+                            <div style="font-size:0.74rem; font-weight:700; opacity:0.8;">SLIDE {s['slide_num']}</div>
+                            <div style="font-weight:700; font-size:0.9rem; margin-top:3px; color:#063B5C;">{html.escape(s['title'])}</div>
+                            {body_html}
+                        </div>
+                        <div style="margin-top:10px;">{badge}</div>
                     </div>
-                    <div style="margin-top:10px;">{badge}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+                    """,
+                    unsafe_allow_html=True,
+                )
 
 
 def _render_pdf_live_viewer(doc: dict, active_role: str, user_email: str) -> None:
@@ -457,10 +462,20 @@ def render_roleshield_tab(active_role: str, user_email: str) -> None:
 
     st.markdown(
         f"""
-        <div class="tc-card-muted">
-            <span class="tc-pill tc-pill-navy">Active Role: {html.escape(active_role)}</span>
-            <span class="tc-pill tc-pill-teal">Format: .{html.escape(str(doc.get('file_ext', '')).upper())}</span>
-            <span class="tc-pill tc-pill-green">Single Master Vault (Zero Duplicates)</span>
+        <div class="tc-vault-banner">
+            <div>
+                <div style="font-size:0.72rem; letter-spacing:0.08em; color:#7DD3FC; font-weight:700; text-transform:uppercase;">
+                    RoleShield Master Vault
+                </div>
+                <div style="font-size:1.06rem; font-weight:700; margin-top:2px;">
+                    1 Approved Master File · Zero Duplicate Copies
+                </div>
+            </div>
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                <span class="tc-pill tc-pill-teal">Active Role: {html.escape(active_role)}</span>
+                <span class="tc-pill tc-pill-navy">.{html.escape(str(doc.get('file_ext', '')).upper())}</span>
+                <span class="tc-pill tc-pill-green">{html.escape(str(doc.get('status', 'Approved')))}</span>
+            </div>
         </div>
         """,
         unsafe_allow_html=True,

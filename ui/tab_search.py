@@ -246,8 +246,8 @@ def _render_ai_usage_bar_html(
 
 
 def _stylize_inline_citations(md_text: str) -> str:
-    """Normalize nested bullets and turn [1], [2] markers into soft teal citation chips."""
-    text = (md_text or "").replace("\r\n", "\n")
+    """Normalize bullets/spacing and turn [1], [2] markers into soft teal citation chips."""
+    text = (md_text or "").replace("\r\n", "\n").strip()
     # Convert literal unicode bullet lines (e.g. '  • **CMR-1...**') into proper Markdown sub-bullets
     text = re.sub(r"(?m)^(\s*)•\s+", lambda m: ("  - " if len(m.group(1)) > 0 else "- "), text)
     return re.sub(
@@ -446,7 +446,7 @@ def _stream_and_persist_turn(
 
         # Step 2: Conditional rewrite + RoleShield + Hybrid pgvector Retrieval
         search_query, rewrite_tokens = ai_client.rewrite_followup_query(
-            guard.masked_text, history
+            guard.masked_text, history, provider="groq"
         )
         slide_ref = (
             ai_client.extract_slide_or_page_ref(guard.masked_text)
@@ -676,7 +676,7 @@ def _render_sources_rail(citations: list[dict[str, Any]]) -> None:
             if raw_content.startswith("[Doc:") and "\n" in raw_content
             else raw_content
         )
-        with st.expander(f"View source text [{cit['source_num']}]"):
+        with st.expander(f"View exact excerpt [{cit['source_num']}]"):
             st.write(display_excerpt)
         if cit.get("document_id"):
             if st.button(

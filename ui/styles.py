@@ -38,8 +38,20 @@ BLOOMFIRE_CSS = """
 /* Typography & Soft SaaS Canvas */
 html, body, .stApp {
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    background-color: #F7F9FC;
+    background-color: #F5F8FB;
     color: #0F2537;
+    font-size: 14px;
+}
+h1, .tc-page-title {
+    font-size: 24px !important;
+    font-weight: 800 !important;
+    color: #063B5C;
+    letter-spacing: -0.02em;
+}
+h3, h4, .tc-card-title {
+    font-size: 16px !important;
+    font-weight: 700 !important;
+    color: #063B5C;
 }
 
 /* Custom Thin Scrollbars */
@@ -94,6 +106,7 @@ header[data-testid="stHeader"] {
     font-weight: 500;
     justify-content: flex-start;
     text-align: left;
+    min-height: 42px;
     padding: 0.55rem 0.85rem;
     border-radius: 10px;
     transition: all 0.15s ease;
@@ -106,11 +119,12 @@ header[data-testid="stHeader"] {
 [data-testid="stSidebar"] div[data-testid="stVerticalBlock"] button[kind="primary"] {
     background: #EBF7F9;
     border: 1px solid #CBEAF0;
-    border-left: 4px solid #00A6CA;
+    border-left: 3px solid #00A6CA;
     color: #063B5C;
     font-weight: 700;
     justify-content: flex-start;
     text-align: left;
+    min-height: 42px;
     padding: 0.55rem 0.85rem;
     border-radius: 10px;
     box-shadow: 0 1px 3px rgba(0, 166, 202, 0.08);
@@ -140,43 +154,58 @@ header[data-testid="stHeader"] {
     background: #FFFFFF;
     border: 1px solid #E2E8F0;
     border-radius: 14px;
-    padding: 12px 22px;
-    margin-bottom: 20px;
+    padding: 12px 20px;
+    margin-bottom: 14px;
     display: flex;
     justify-content: space-between;
     align-items: center;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 14px;
     box-shadow: 0 2px 8px rgba(6, 59, 92, 0.04);
 }
 .tc-topbar-left {
     display: flex;
     align-items: center;
-    gap: 16px;
-    flex-wrap: wrap;
+    gap: 14px;
+    flex-wrap: nowrap;
+    min-width: 0;
 }
 .tc-topbar-divider {
     width: 1px;
-    height: 30px;
+    height: 28px;
     background: #E2E8F0;
+    flex-shrink: 0;
+}
+.tc-topbar-title-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: nowrap;
+    white-space: nowrap;
 }
 .tc-topbar-workspace {
-    font-size: 1.08rem;
-    font-weight: 700;
+    font-size: 1.15rem;
+    font-weight: 800;
     color: #063B5C;
     line-height: 1.2;
 }
 .tc-topbar-powered {
-    font-size: 0.76rem;
-    font-weight: 500;
+    font-size: 12px;
+    font-weight: 600;
     color: #007A8C;
-    margin-top: 2px;
+    background: #EBF7F9;
+    border: 1px solid #BAE6EF;
+    padding: 3px 10px;
+    border-radius: 999px;
 }
 .tc-topbar-right {
     display: flex;
     align-items: center;
+    justify-content: flex-end;
     gap: 8px;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    white-space: nowrap;
+    flex-shrink: 0;
 }
 .tc-status-pill {
     display: inline-flex;
@@ -187,7 +216,7 @@ header[data-testid="stHeader"] {
     color: #0F2537;
     padding: 5px 12px;
     border-radius: 999px;
-    font-size: 0.78rem;
+    font-size: 12px;
     font-weight: 600;
 }
 .tc-status-pill-green {
@@ -312,21 +341,66 @@ div[data-testid="stTextInput"] input:focus {
     margin-bottom: 16px;
     box-shadow: 0 4px 12px rgba(6, 59, 92, 0.14);
 }
+/* KPI strip for Radar tab */
+.tc-kpi-strip {
+    display: flex;
+    gap: 14px;
+    margin-bottom: 16px;
+    flex-wrap: nowrap;
+}
+.tc-kpi-card {
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 12px;
+    padding: 14px 20px;
+    flex: 1;
+    box-shadow: 0 1px 4px rgba(6,59,92,0.04);
+}
+.tc-radar-diff-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    align-items: stretch;
+    margin-top: 10px;
+}
 .tc-diff-box {
     background: #FFFDF8;
     border: 1px solid #F3DCA8;
     border-left: 4px solid #D97706;
     border-radius: 10px;
     padding: 12px 16px;
-    margin: 10px 0;
     font-size: 0.88rem;
+    line-height: 1.5;
+}
+.tc-diff-box-new {
+    background: #F0FDF4;
+    border: 1px solid #BBF7D0;
+    border-left: 4px solid #16A34A;
+    border-radius: 10px;
+    padding: 12px 16px;
+    font-size: 0.88rem;
+    line-height: 1.5;
 }
 
-/* RoleShield Slide Grid Cards */
+/* RoleShield Dark-Navy Master Vault Summary Bar & Slide Grid Cards */
+.tc-vault-banner {
+    background: linear-gradient(135deg, #063B5C 0%, #094D75 100%);
+    color: #FFFFFF;
+    padding: 14px 20px;
+    border-radius: 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 14px;
+    box-shadow: 0 3px 10px rgba(6, 59, 92, 0.12);
+}
 .tc-slide-card {
     border-radius: 14px;
-    padding: 15px;
-    min-height: 155px;
+    padding: 14px 15px;
+    min-height: 110px;
+    height: 100%;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -391,8 +465,10 @@ div[data-testid="stTextInput"] input:focus {
     border: 1px solid #E2E8F0;
     border-top: 3px solid #00A6CA;
     border-radius: 12px;
-    padding: 12px 14px;
+    padding: 14px 16px;
     margin-bottom: 12px;
+    min-height: 310px;
+    height: 100%;
     box-shadow: 0 1px 4px rgba(6, 59, 92, 0.04);
 }
 

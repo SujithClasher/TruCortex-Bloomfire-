@@ -32,21 +32,21 @@ def _render_sql_card(title: str, sql_text: str, matches_rules: bool = True) -> N
     )
     st.markdown(
         f"""
-        <div class="tc-sql-card">
-            <div class="tc-sql-card-header">
+        <div class="tc-sql-card" style="margin-bottom:4px; border-bottom-left-radius:6px; border-bottom-right-radius:6px;">
+            <div class="tc-sql-card-header" style="margin-bottom:0; padding-bottom:0; border-bottom:none;">
                 <div>
-                    <strong style="color:#FFFFFF; font-size:0.92rem;">{html.escape(title)}</strong>
+                    <strong style="color:#FFFFFF; font-size:0.94rem;">{html.escape(title)}</strong>
                 </div>
                 <div>
                     {badge}
                     <span class="tc-pill tc-pill-teal">Zero Live DB · Zero PII</span>
                 </div>
             </div>
-            <pre class="tc-sql-pre">{html.escape(sql_text)}</pre>
         </div>
         """,
         unsafe_allow_html=True,
     )
+    st.code(sql_text, language="sql")
 
 
 def render_schemalens_tab(active_role: str, user_email: str, guard_mode: str) -> None:
@@ -85,13 +85,26 @@ def render_schemalens_tab(active_role: str, user_email: str, guard_mode: str) ->
         )
         return
 
-    selected_idx = st.selectbox(
-        "Approved Data Dictionary (RLS-Filtered)",
-        range(len(schemas)),
-        format_func=lambda i: (
-            f"{schemas[i]['schema_name']} ({schemas[i]['vertical']}) · Owner: {schemas[i]['owner_name']}"
-        ),
-    )
+    top_sel, top_pills = st.columns([2.4, 1.4], gap="medium", vertical_alignment="center")
+    with top_sel:
+        selected_idx = st.selectbox(
+            "Approved Data Dictionary (RLS-Filtered)",
+            range(len(schemas)),
+            format_func=lambda i: (
+                f"{schemas[i]['schema_name']} ({schemas[i]['vertical']}) · Owner: {schemas[i]['owner_name']}"
+            ),
+            label_visibility="collapsed",
+        )
+    with top_pills:
+        st.markdown(
+            """
+            <div style="display:flex; justify-content:flex-end; align-items:center; gap:6px; flex-wrap:nowrap; white-space:nowrap;">
+                <span class="tc-pill tc-pill-green">Owner Certified</span>
+                <span class="tc-pill tc-pill-teal">Zero Live DB · Zero PII</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
     schema = schemas[selected_idx]
     metadata = schema.get("metadata_json") or {}
 
@@ -162,12 +175,23 @@ def render_schemalens_tab(active_role: str, user_email: str, guard_mode: str) ->
                 )
 
     elif sub_view.startswith("2."):
-        if st.button(
-            'Load Demo Prompt: "Total active balance by score band"',
-            icon=":material/terminal:",
-            width="content",
-        ):
-            st.session_state["schemalens_nl_q"] = "Total active balance by score band"
+        sample_c1, sample_c2 = st.columns(2, gap="small")
+        with sample_c1:
+            if st.button(
+                'Sample 1: "Total active balance by score band"',
+                icon=":material/terminal:",
+                width="stretch",
+            ):
+                st.session_state["schemalens_nl_q"] = "Total active balance by score band"
+        with sample_c2:
+            if st.button(
+                'Sample 2: "Active accounts and enquiries by score band"',
+                icon=":material/terminal:",
+                width="stretch",
+            ):
+                st.session_state["schemalens_nl_q"] = (
+                    "Total active balance and ENQ_04 enquiry count by score band for Active accounts"
+                )
 
         nl_question = st.text_input(
             "Describe the metric or query in plain English",
@@ -231,7 +255,7 @@ def render_schemalens_tab(active_role: str, user_email: str, guard_mode: str) ->
             value=DEFAULT_LEGACY_SQL,
             height=210,
         )
-        if st.button("Audit Legacy Script", icon=":material/policy:", type="primary", width="content"):
+        if st.button("Audit Script", icon=":material/policy:", type="primary", width="content"):
             if not legacy_sql.strip():
                 st.warning("Paste an SQL script to audit.")
             elif not ai_client.is_configured():

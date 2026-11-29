@@ -171,7 +171,7 @@ def main() -> None:
 
     active_role = st.session_state["active_role"]
     user_email = st.session_state["user_email"]
-    user_name = st.session_state["user_full_name"]
+    user_name = st.session_state["user_full_name"]  # noqa: F841
 
     logo_html = (
         f'<img src="{logo_uri}" alt="TransUnion CIBIL" style="height: 36px; width: auto;" />'
@@ -179,29 +179,37 @@ def main() -> None:
         else '<strong style="color:#063B5C;">TransUnion CIBIL</strong>'
     )
 
-    with st.container(border=True):
-        head_l, head_r = st.columns([1.45, 1.0], gap="medium", vertical_alignment="center")
-        with head_l:
-            st.markdown(
-                f"""
-                <div class="tc-topbar-left">
-                    {logo_html}
-                    <div class="tc-topbar-divider"></div>
-                    <div>
-                        <div class="tc-topbar-workspace">TruCortex</div>
-                        <div class="tc-topbar-powered">Powered by Bloomfire Synapse AI</div>
-                    </div>
+    # ── Top Header Bar (perfectly vertically centered flex row) ────────────────
+    st.markdown(
+        f"""
+        <div class="tc-topbar">
+            <div class="tc-topbar-left">
+                {logo_html}
+                <div class="tc-topbar-divider"></div>
+                <div class="tc-topbar-title-row">
+                    <span class="tc-topbar-workspace">TruCortex</span>
+                    <span class="tc-topbar-powered">Powered by Bloomfire Synapse AI</span>
                 </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        with head_r:
-            doc_search_q = st.text_input(
-                "Search Knowledge Base Documents",
-                key="kb_doc_search",
-                placeholder="Search documents in knowledge base (CV CMR, CIR v5.0, SOP)...",
-                label_visibility="collapsed",
-            )
+            </div>
+            <div class="tc-topbar-right">
+                <span class="tc-status-pill"><strong>Role:</strong>&nbsp;{html.escape(active_role)}</span>
+                <span class="tc-status-pill tc-status-pill-green">
+                    <span class="tc-dot-green"></span>GuardLLM: Active ({html.escape(guard_mode)})
+                </span>
+                <span class="tc-status-pill">Zero PII Stored</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # ── KB Document Search bar — full-width below header ──────────────────────
+    doc_search_q = st.text_input(
+        "Search Knowledge Base Documents",
+        key="kb_doc_search",
+        placeholder="🔍  Search documents in knowledge base (CIR v5.0, CMR, SOP)...",
+        label_visibility="collapsed",
+    )
 
     if not supabase_client.is_configured():
         st.warning(

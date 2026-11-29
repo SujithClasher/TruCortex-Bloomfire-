@@ -2,12 +2,35 @@
 
 from __future__ import annotations
 
+import re
+
 import pandas as pd
 import streamlit as st
 
 from services import ai_client, impact_radar, ingestion, schemalens
 from services.roleshield import ALL_ROLES
-from services.supabase_client import fetch_audit_logs, insert_audit_log
+from services.supabase_client import fetch_audit_logs, fetch_documents, insert_audit_log
+
+_STANDARD_AUDIT_ACTIONS = [
+    "SEARCH",
+    "PII_MASKED",
+    "PII_BLOCKED",
+    "ROLESHIELD_BLOCK",
+    "ALERT_CONFIRMED",
+    "SQL_GENERATED",
+]
+
+
+def _extract_provider_and_tokens(details: str) -> tuple[str, str]:
+    """Parse provider engine and token count from audit_logs.details when present."""
+    text = details or ""
+    prov_m = re.search(r"Engine:\s*([^·\n]+)", text)
+    provider = prov_m.group(1).strip() if prov_m else "-"
+    tok_m = re.search(r"(?:Tokens used:\s*|Cached\s*·\s*|)(\d+)\s*(?:answer\s+)?tokens", text, re.IGNORECASE)
+    if not tok_m:
+        tok_m = re.search(r"Tokens used:\s*(\d+)", text, re.IGNORECASE)
+    tokens = tok_m.group(1) if tok_m else "-"
+    return provider, tokens
 
 
 def render_governance_tab(active_role: str, user_email: str) -> None:
@@ -155,18 +178,60 @@ def render_governance_tab(active_role: str, user_email: str) -> None:
                     except Exception as exc:
                         st.error(f"Dictionary parse failed: {exc}")
 
+    # ── Document Registry ─────────────────────────────────────────────────────
+    st.divider()
+    st.markdown("#### Document Registry")
+    try:
+        all_docs = fetch_documents(role_filter=active_role)
+        if all_docs:
+            registry_rows = []
+            for d in all_docs:
+                registry_rows.append({
+                    "Title": d.get("title", ""),
+                    "Version": d.get("version", ""),
+                    "Status": d.get("status", ""),
+                    "Owner": d.get("owner_name", ""),
+                    "Allowed Roles": ", ".join(d.get("allowed_roles") or []),
+                    "Source": d.get("source_system") or d.get("doc_type", ""),
+                })
+            df_registry = pd.DataFrame(registry_rows)
+            st.dataframe(df_registry, width="stretch", hide_index=True)
+        else:
+            st.info("No documents published to the knowledge base yet.")
+    except Exception as exc:
+        st.warning(f"Could not load document registry: {exc}")
+
+    # ── Zero-PII Audit Log ────────────────────────────────────────────────────
     st.divider()
     st.markdown("#### Zero-PII Governance & Security Audit Log")
     if not logs:
         st.info("No audit log entries recorded yet.")
         return
 
-    action_types = ["ALL"] + sorted({str(l.get("action_type", "")) for l in logs if l.get("action_type")})
+    observed_actions = {str(l.get("action_type", "")) for l in logs if l.get("action_type")}
+    extra_actions = sorted(observed_actions - set(_STANDARD_AUDIT_ACTIONS))
+    action_types = ["All"] + _STANDARD_AUDIT_ACTIONS + extra_actions
     chosen_action = st.selectbox("Filter by Action Type", action_types)
-    if chosen_action != "ALL":
+    if chosen_action != "All":
         logs = [l for l in logs if l.get("action_type") == chosen_action]
 
-    df_logs = pd.DataFrame(logs)[
-        ["created_at", "user_role", "user_email", "action_type", "masked_input", "details", "latency_ms"]
-    ]
+    if not logs:
+        st.info(f"No `{chosen_action}` audit events recorded yet.")
+        return
+
+    audit_rows = []
+    for entry in logs:
+        provider, tokens = _extract_provider_and_tokens(str(entry.get("details") or ""))
+        lat_val = entry.get("latency_ms")
+        audit_rows.append({
+            "Timestamp": str(entry.get("created_at") or ""),
+            "Role": str(entry.get("user_role") or ""),
+            "Action": str(entry.get("action_type") or ""),
+            "Masked Input": str(entry.get("masked_input") or "-"),
+            "Provider": provider,
+            "Tokens": tokens,
+            "Latency (ms)": int(lat_val) if lat_val is not None else None,
+        })
+    df_logs = pd.DataFrame(audit_rows)
+    df_logs["Latency (ms)"] = pd.to_numeric(df_logs["Latency (ms)"], errors="coerce").astype("Int64")
     st.dataframe(df_logs, width="stretch", hide_index=True)
