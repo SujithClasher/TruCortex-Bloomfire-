@@ -567,27 +567,27 @@ def _stream_and_persist_turn(
 
     stream_meta: dict[str, Any] = {}
     is_tier2 = route_tier == 2
-    stream_pill = (
-        '<span class="tc-pill tc-pill-amber" style="margin:0;">General Financial Intelligence · Not from Internal CIBIL Docs</span>'
-        if is_tier2
-        else '<span class="tc-pill tc-pill-green" style="margin:0;">Owner Approved · Internal CIBIL KB</span>'
-    )
+    tier2_pill_html = '<span class="tc-pill tc-pill-amber" style="margin:0;">General Financial Intelligence · Not from Internal CIBIL Docs</span>'
+    tier1_pill_html = '<span class="tc-pill tc-pill-green" style="margin:0;">Owner Approved · Internal CIBIL KB</span>'
+    oos_pill_html = '<span class="tc-pill tc-pill-navy" style="margin:0;">Out of Scope</span>'
+    stream_pill = tier2_pill_html if is_tier2 else tier1_pill_html
     stream_model_tier = "primary" if is_tier2 else "fast"
     stream_out_cap = 450 if is_tier2 else 300
 
-    with st.container(border=True):
-        st.markdown(
-            f"""
-            <div class="tc-assistant-header">
-                <div style="display:flex; align-items:center; gap:9px;">
-                    {_tu_badge_html(28)}
-                    <strong style="color:#063B5C; font-size:0.92rem;">Synapse AI</strong>
-                </div>
-                {stream_pill}
-            </div>
-            """,
-            unsafe_allow_html=True,
+    def _header_markup(pill_html: str) -> str:
+        return (
+            '<div class="tc-assistant-header">'
+            '<div style="display:flex; align-items:center; gap:9px;">'
+            f'{_tu_badge_html(28)}'
+            '<strong style="color:#063B5C; font-size:0.92rem;">Synapse AI</strong>'
+            '</div>'
+            f'{pill_html}'
+            '</div>'
         )
+
+    with st.container(border=True):
+        live_header_slot = st.empty()
+        live_header_slot.markdown(_header_markup(stream_pill), unsafe_allow_html=True)
         live_usage_slot = st.empty()
         live_usage_slot.markdown(
             _render_ai_usage_bar_html(
@@ -597,55 +597,94 @@ def _stream_and_persist_turn(
             ),
             unsafe_allow_html=True,
         )
+        live_body_slot = st.empty()
+        with live_body_slot.container():
+            if is_tier2:
+                raw_streamed = st.write_stream(
+                    ai_client.stream_financial_answer(
+                        search_query,
+                        history=history,
+                        user_role=active_role,
+                        meta_out=stream_meta,
+                    )
+                )
+            else:
+                raw_streamed = st.write_stream(
+                    ai_client.stream_answer(
+                        search_query,
+                        relevant_chunks,
+                        history=history,
+                        user_role=active_role,
+                        meta_out=stream_meta,
+                    )
+                )
+
         if is_tier2:
-            raw_streamed = st.write_stream(
-                ai_client.stream_financial_answer(
-                    search_query,
-                    history=history,
-                    user_role=active_role,
-                    meta_out=stream_meta,
-                )
-            )
+            finalized = stream_meta.get("cached_result") or stream_meta.get("finalized_result") or {
+                "answer": str(raw_streamed or ""),
+                "citations": [],
+                "confidence": "General Financial",
+                "refused": False,
+                "tokens_used": int(stream_meta.get("tokens_used", 0)),
+                "cached": bool(stream_meta.get("cached", False)),
+                "provider_used": str(stream_meta.get("provider_used", "Groq")),
+            }
         else:
-            raw_streamed = st.write_stream(
-                ai_client.stream_answer(
+            finalized = (
+                stream_meta.get("cached_result")
+                or stream_meta.get("finalized_result")
+                or ai_client.finalize_qa_answer(
                     search_query,
-                    relevant_chunks,
-                    history=history,
-                    user_role=active_role,
-                    meta_out=stream_meta,
+                    str(raw_streamed or ""),
+                    stream_meta.get("ordered_chunks") or relevant_chunks,
+                    latency_ms=int((time.perf_counter() - t_start) * 1000),
+                    tokens_used=int(stream_meta.get("tokens_used", 0)),
+                    cached=bool(stream_meta.get("cached", False)),
+                    model_id=str(stream_meta.get("model", "")),
+                    provider_used=str(stream_meta.get("provider_used", "Groq")),
                 )
             )
-        stream_tokens_done = rewrite_tokens + int(stream_meta.get("tokens_used", 0))
+            # Seamless fallback: if Tier 1 chunks did not answer a genuine financial question, route to Tier 2
+            if finalized.get("refused"):
+                if ai_client.is_financial_domain_query(guard.masked_text):
+                    is_tier2 = True
+                    tier1_tokens = int(finalized.get("tokens_used", 0))
+                    live_header_slot.markdown(_header_markup(tier2_pill_html), unsafe_allow_html=True)
+                    live_usage_slot.markdown(
+                        _render_ai_usage_bar_html(
+                            streaming=True,
+                            model_hint=ai_client.get_model_id("primary"),
+                            out_cap=450,
+                        ),
+                        unsafe_allow_html=True,
+                    )
+                    fin_meta: dict[str, Any] = {}
+                    with live_body_slot.container():
+                        fin_streamed = st.write_stream(
+                            ai_client.stream_financial_answer(
+                                guard.masked_text,
+                                history=history,
+                                user_role=active_role,
+                                meta_out=fin_meta,
+                            )
+                        )
+                    finalized = fin_meta.get("cached_result") or fin_meta.get("finalized_result") or {
+                        "answer": str(fin_streamed or ""),
+                        "citations": [],
+                        "confidence": "General Financial",
+                        "refused": False,
+                        "tokens_used": int(fin_meta.get("tokens_used", 0)),
+                        "cached": bool(fin_meta.get("cached", False)),
+                        "provider_used": str(fin_meta.get("provider_used", "Groq")),
+                    }
+                    finalized = dict(finalized, tokens_used=tier1_tokens + int(finalized.get("tokens_used", 0)))
+                else:
+                    live_header_slot.markdown(_header_markup(oos_pill_html), unsafe_allow_html=True)
+
+        stream_tokens_done = rewrite_tokens + int(finalized.get("tokens_used", 0))
         live_usage_slot.markdown(
             _render_ai_usage_bar_html(stream_tokens_done, streaming=False),
             unsafe_allow_html=True,
-        )
-
-    if is_tier2:
-        finalized = stream_meta.get("cached_result") or stream_meta.get("finalized_result") or {
-            "answer": str(raw_streamed or ""),
-            "citations": [],
-            "confidence": "General Financial",
-            "refused": False,
-            "tokens_used": int(stream_meta.get("tokens_used", 0)),
-            "cached": bool(stream_meta.get("cached", False)),
-            "provider_used": str(stream_meta.get("provider_used", "Groq")),
-        }
-    else:
-        finalized = (
-            stream_meta.get("cached_result")
-            or stream_meta.get("finalized_result")
-            or ai_client.finalize_qa_answer(
-                search_query,
-                str(raw_streamed or ""),
-                stream_meta.get("ordered_chunks") or relevant_chunks,
-                latency_ms=int((time.perf_counter() - t_start) * 1000),
-                tokens_used=int(stream_meta.get("tokens_used", 0)),
-                cached=bool(stream_meta.get("cached", False)),
-                model_id=str(stream_meta.get("model", "")),
-                provider_used=str(stream_meta.get("provider_used", "Groq")),
-            )
         )
 
     total_ms = int((time.perf_counter() - t_start) * 1000)
@@ -816,6 +855,7 @@ def render_search_tab(active_role: str, user_email: str, guard_mode: str) -> Non
                         st.session_state["pending_starter_prompt"] = prompt_text
                         st.rerun()
 
+        live_welcome_slot = st.container()
         user_prompt = st.chat_input(
             f"Ask a CIBIL policy, product, or compliance question as {active_role}...",
             key=f"synapse_chat_input_{active_role}",
@@ -825,15 +865,16 @@ def render_search_tab(active_role: str, user_email: str, guard_mode: str) -> Non
             unsafe_allow_html=True,
         )
         if user_prompt and user_prompt.strip():
-            _stream_and_persist_turn(
-                raw_query=user_prompt.strip(),
-                active_role=active_role,
-                user_email=user_email,
-                guard_mode=guard_mode,
-                db_ready=db_ready,
-                session_id=selected_id,
-                history=messages,
-            )
+            with live_welcome_slot:
+                _stream_and_persist_turn(
+                    raw_query=user_prompt.strip(),
+                    active_role=active_role,
+                    user_email=user_email,
+                    guard_mode=guard_mode,
+                    db_ready=db_ready,
+                    session_id=selected_id,
+                    history=messages,
+                )
             st.rerun()
         return
 
@@ -897,16 +938,19 @@ def render_search_tab(active_role: str, user_email: str, guard_mode: str) -> Non
         for idx, msg in enumerate(messages):
             _render_saved_message(msg, idx)
 
+        live_turn_slot = st.container()
+
         if pending_prompt:
-            _stream_and_persist_turn(
-                raw_query=pending_prompt,
-                active_role=active_role,
-                user_email=user_email,
-                guard_mode=guard_mode,
-                db_ready=db_ready,
-                session_id=selected_id,
-                history=messages,
-            )
+            with live_turn_slot:
+                _stream_and_persist_turn(
+                    raw_query=pending_prompt,
+                    active_role=active_role,
+                    user_email=user_email,
+                    guard_mode=guard_mode,
+                    db_ready=db_ready,
+                    session_id=selected_id,
+                    history=messages,
+                )
             st.rerun()
 
         user_prompt = st.chat_input(
@@ -918,15 +962,16 @@ def render_search_tab(active_role: str, user_email: str, guard_mode: str) -> Non
             unsafe_allow_html=True,
         )
         if user_prompt and user_prompt.strip():
-            _stream_and_persist_turn(
-                raw_query=user_prompt.strip(),
-                active_role=active_role,
-                user_email=user_email,
-                guard_mode=guard_mode,
-                db_ready=db_ready,
-                session_id=selected_id,
-                history=messages,
-            )
+            with live_turn_slot:
+                _stream_and_persist_turn(
+                    raw_query=user_prompt.strip(),
+                    active_role=active_role,
+                    user_email=user_email,
+                    guard_mode=guard_mode,
+                    db_ready=db_ready,
+                    session_id=selected_id,
+                    history=messages,
+                )
             st.rerun()
 
     if src_col is not None and latest_citations:

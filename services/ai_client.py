@@ -244,16 +244,25 @@ def format_chat_history(
     return formatted
 
 
+_FRESH_QUESTION_RE = re.compile(
+    r"^(?:what\s+(?:is|if|are)|who\s+(?:is|was|won)|explain|define|give\s+me|how\s+(?:does|do|to)|tell\s+me\s+about|write\s+a)\b",
+    re.IGNORECASE,
+)
+
+
 def needs_query_rewrite(query: str, history: list[dict[str, Any]]) -> bool:
-    """Only rewrite when history exists AND the new question is short or has follow-up refs."""
+    """Only rewrite when history exists AND the query actually references prior context."""
     if not history:
         return False
     cleaned = (query or "").strip()
     if not cleaned:
         return False
-    if len(cleaned.split()) <= 7 or _FOLLOWUP_RE.search(cleaned):
+    if _FOLLOWUP_RE.search(cleaned):
         return True
-    return False
+    # Standalone definitional / off-topic questions ("What if MFI", "What is MFI Score?") must not inherit old history
+    if _FRESH_QUESTION_RE.match(cleaned):
+        return False
+    return len(cleaned.split()) <= 4
 
 
 def _deterministic_followup_stitch(query: str, history: list[dict[str, str]]) -> str:

@@ -220,6 +220,10 @@ class TestChatMemoryHelpers(unittest.TestCase):
                 trimmed,
             )
         )
+        # Fresh standalone financial/product queries must NOT inherit previous chat topic
+        self.assertFalse(ai_client.needs_query_rewrite("What if MFI", trimmed))
+        self.assertFalse(ai_client.needs_query_rewrite("What is MFI Score?", trimmed))
+        self.assertTrue(ai_client.is_financial_domain_query("What if MFI"))
         self.assertEqual(ai_client.extract_slide_or_page_ref("Show me slide 7 from it"), 7)
 
 
