@@ -160,10 +160,18 @@ def _persist_turn(
             )
             session_id = sess["id"]
             st.session_state["active_chat_session_by_role"][role_key] = session_id
+            st.session_state[f"session_picker_{active_role}"] = session_id
         else:
             existing = fetch_chat_messages(session_id, limit=1)
             if not existing:
                 update_chat_session_title(session_id, masked_user_text[:55])
+            else:
+                try:
+                    from services.supabase_client import touch_chat_session
+
+                    touch_chat_session(session_id)
+                except Exception:
+                    pass
 
         insert_chat_message(
             session_id=session_id,
@@ -273,11 +281,12 @@ def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
     lat_s = (int(msg.get("latency_ms") or 0)) / 1000.0
     content = msg.get("content") or ""
     msg_id = msg.get("id", f"local_{idx}")
+    default_provider = "Groq" if conf == "General Financial" else "Synapse AI"
     provider_used = (
         msg.get("provider_used")
         or (cits[0].get("provider_used") if cits else None)
         or st.session_state.get("msg_provider_map", {}).get(msg_id)
-        or "Synapse AI"
+        or default_provider
     )
 
     # Distinct refined callout cards for RoleShield blocks & Out-of-Scope KB refusals
@@ -350,6 +359,14 @@ def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
     footer_text = " · ".join(footer_parts)
 
     styled_md = _stylize_inline_citations(content)
+    tier2_notice_html = (
+        '<div class="tc-tier2-notice">'
+        '<strong>External Credit &amp; Banking Intelligence:</strong> Not sourced from internal TransUnion CIBIL documents. '
+        'Verify product-specific rules against approved internal docs before sharing externally.'
+        '</div>'
+        if conf == "General Financial"
+        else ""
+    )
     with st.container(border=True):
         st.markdown(
             f"""
@@ -360,6 +377,7 @@ def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
                 </div>
                 <span class="tc-pill {badge_cls}" style="margin:0;">{html.escape(approval_label)}</span>
             </div>
+            {tier2_notice_html}
             """,
             unsafe_allow_html=True,
         )
@@ -510,7 +528,9 @@ def _stream_and_persist_turn(
                 if str(sc.get("chunk_id")) not in existing_ids:
                     chunks.insert(0, sc)
 
-        route_tier, relevant_chunks = ai_client.route_query_tier(search_query, chunks)
+        route_tier, relevant_chunks = ai_client.route_query_tier(
+            search_query, chunks, history=history, raw_query=guard.masked_text
+        )
         st.write("✓ RoleShield + 3-Tier Enterprise Router")
 
         if route_tier == 3:
@@ -585,9 +605,19 @@ def _stream_and_persist_turn(
             '</div>'
         )
 
+    tier2_notice_markup = (
+        '<div class="tc-tier2-notice">'
+        '<strong>External Credit &amp; Banking Intelligence:</strong> Not sourced from internal TransUnion CIBIL documents. '
+        'Verify product-specific rules against approved internal docs before sharing externally.'
+        '</div>'
+    )
+
     with st.container(border=True):
         live_header_slot = st.empty()
         live_header_slot.markdown(_header_markup(stream_pill), unsafe_allow_html=True)
+        live_notice_slot = st.empty()
+        if is_tier2:
+            live_notice_slot.markdown(tier2_notice_markup, unsafe_allow_html=True)
         live_usage_slot = st.empty()
         live_usage_slot.markdown(
             _render_ai_usage_bar_html(
@@ -650,6 +680,7 @@ def _stream_and_persist_turn(
                     is_tier2 = True
                     tier1_tokens = int(finalized.get("tokens_used", 0))
                     live_header_slot.markdown(_header_markup(tier2_pill_html), unsafe_allow_html=True)
+                    live_notice_slot.markdown(tier2_notice_markup, unsafe_allow_html=True)
                     live_usage_slot.markdown(
                         _render_ai_usage_bar_html(
                             streaming=True,
@@ -780,6 +811,42 @@ def _render_sources_rail(citations: list[dict[str, Any]]) -> None:
     st.markdown("</div>", unsafe_allow_html=True)
 
 
+def _build_session_label_map(sessions: list[dict[str, Any]]) -> dict[Any, str]:
+    """Build collision-free dropdown labels even when multiple sessions share a title."""
+    counts: dict[str, int] = {}
+    out: dict[Any, str] = {}
+    for s in sessions:
+        base = str(s.get("title") or "New Chat").strip() or "New Chat"
+        n = counts.get(base, 0) + 1
+        counts[base] = n
+        out[s["id"]] = base if n == 1 else f"{base} ({n})"
+    return out
+
+
+def _on_pick_session(picker_key: str, role_key: str, sync_key: str | None = None) -> None:
+    chosen = st.session_state.get(picker_key)
+    st.session_state["active_chat_session_by_role"][role_key] = chosen
+    if sync_key:
+        st.session_state[sync_key] = chosen
+
+
+def _on_new_chat(
+    *,
+    db_ready: bool,
+    user_email: str,
+    active_role: str,
+    role_key: str,
+) -> None:
+    if db_ready:
+        new_sess = create_chat_session(user_email, active_role, title="New Chat")
+        st.session_state["active_chat_session_by_role"][role_key] = new_sess["id"]
+        st.session_state[f"session_picker_{active_role}"] = new_sess["id"]
+        st.session_state.pop(f"welcome_sess_{active_role}", None)
+    else:
+        st.session_state.setdefault("local_chat_messages_by_role", {})[role_key] = []
+    st.session_state.pop("last_guard_banner", None)
+
+
 def render_search_tab(active_role: str, user_email: str, guard_mode: str) -> None:
     """Render Claude-inspired TransUnion CIBIL streaming chat interface."""
     db_ready, sessions, selected_id, messages = _get_role_chat_state(user_email, active_role)
@@ -807,25 +874,31 @@ def render_search_tab(active_role: str, user_email: str, guard_mode: str) -> Non
                 unsafe_allow_html=True,
             )
 
+    pending_prompt = st.session_state.pop("pending_starter_prompt", None)
+
     # Empty Chat State: spacious centered Claude-style welcome (Sources rail hidden)
-    if not messages and not st.session_state.get("pending_starter_prompt"):
+    if not messages and not pending_prompt:
         if db_ready and sessions:
-            top_l, top_r = st.columns([4, 1], gap="small")
-            with top_l:
-                options = [None] + [s["id"] for s in sessions]
-                label_map = {s["id"]: f"Recent: {s['title']}" for s in sessions}
-                label_map[None] = "New Chat"
-                chosen = st.selectbox(
-                    "Recent Chats",
-                    options,
-                    index=0,
-                    format_func=lambda sid: label_map.get(sid, "Chat"),
-                    key=f"welcome_sess_{active_role}",
-                    label_visibility="collapsed",
-                )
-                if chosen is not None:
-                    st.session_state["active_chat_session_by_role"][role_key] = chosen
-                    st.rerun()
+            other_sessions = [s for s in sessions if s["id"] != selected_id]
+            if other_sessions:
+                top_l, _ = st.columns([4, 1], gap="small")
+                with top_l:
+                    options = [selected_id] + [s["id"] for s in other_sessions]
+                    label_map = _build_session_label_map(other_sessions)
+                    label_map = {sid: f"Recent: {lbl}" for sid, lbl in label_map.items()}
+                    label_map[selected_id] = "New Chat"
+                    w_key = f"welcome_sess_{active_role}"
+                    if st.session_state.get(w_key) not in options:
+                        st.session_state[w_key] = selected_id
+                    st.selectbox(
+                        "Recent Chats",
+                        options,
+                        format_func=lambda sid: label_map.get(sid, "Chat"),
+                        key=w_key,
+                        on_change=_on_pick_session,
+                        args=(w_key, role_key, f"session_picker_{active_role}"),
+                        label_visibility="collapsed",
+                    )
 
         st.markdown(
             f"""
@@ -855,125 +928,111 @@ def render_search_tab(active_role: str, user_email: str, guard_mode: str) -> Non
                         st.session_state["pending_starter_prompt"] = prompt_text
                         st.rerun()
 
-        live_welcome_slot = st.container()
-        user_prompt = st.chat_input(
-            f"Ask a CIBIL policy, product, or compliance question as {active_role}...",
-            key=f"synapse_chat_input_{active_role}",
-        )
-        st.markdown(
-            '<div class="tc-composer-trust">Protected by GuardLLM (Zero PII Stored) · RoleShield Active · Powered by Bloomfire Synapse AI</div>',
-            unsafe_allow_html=True,
-        )
-        if user_prompt and user_prompt.strip():
-            with live_welcome_slot:
-                _stream_and_persist_turn(
-                    raw_query=user_prompt.strip(),
-                    active_role=active_role,
-                    user_email=user_email,
-                    guard_mode=guard_mode,
-                    db_ready=db_ready,
-                    session_id=selected_id,
-                    history=messages,
-                )
-            st.rerun()
-        return
-
-    # Handle starter card click cleanly inside active chat view
-    pending_prompt = st.session_state.pop("pending_starter_prompt", None)
-
-    # Top compact chat bar
-    tb1, tb2, tb3 = st.columns([3.4, 1.3, 1.2], gap="small")
-    with tb1:
-        if db_ready and sessions:
-            options = [s["id"] for s in sessions]
-            if selected_id not in options:
-                options = [None] + options  # type: ignore[list-item]
-            label_map = {s["id"]: s["title"] for s in sessions}
-            label_map[None] = "New Chat (Unsaved)"  # type: ignore[index]
-            cur_idx = options.index(selected_id) if selected_id in options else 0
-            chosen_sess = st.selectbox(
-                "Recent Chats",
-                options,
-                index=cur_idx,
-                format_func=lambda sid: label_map.get(sid, "Chat"),
-                key=f"session_picker_{active_role}",
-                label_visibility="collapsed",
-            )
-            if chosen_sess != selected_id:
-                st.session_state["active_chat_session_by_role"][role_key] = chosen_sess
-                st.rerun()
-        else:
-            st.markdown(
-                f'<span class="tc-pill tc-pill-teal">{html.escape(active_role)} · {html.escape(engine_label)}</span>',
-                unsafe_allow_html=True,
-            )
-    with tb2:
-        if st.button("+ New Chat", icon=":material/add_comment:", width="stretch"):
-            if db_ready:
-                new_sess = create_chat_session(user_email, active_role, title="New Chat")
-                st.session_state["active_chat_session_by_role"][role_key] = new_sess["id"]
-            else:
-                st.session_state.setdefault("local_chat_messages_by_role", {})[role_key] = []
-            st.session_state.pop("last_guard_banner", None)
-            st.rerun()
-    with tb3:
-        show_sources = True
-        if latest_citations:
-            show_sources = st.toggle(
-                f"Sources ({len(latest_citations)})",
-                value=True,
-                key=f"show_sources_{active_role}",
-            )
-        else:
-            show_sources = False
-
-    # Active Chat Canvas: 68% Editorial Chat / 32% Sticky Sources Inspector
-    if show_sources and latest_citations:
-        chat_col, src_col = st.columns([0.68, 0.32], gap="large")
-    else:
-        _, chat_col, _ = st.columns([0.08, 0.84, 0.08])
-        src_col = None
-
-    with chat_col:
-        for idx, msg in enumerate(messages):
-            _render_saved_message(msg, idx)
-
         live_turn_slot = st.container()
-
-        if pending_prompt:
-            with live_turn_slot:
-                _stream_and_persist_turn(
-                    raw_query=pending_prompt,
-                    active_role=active_role,
-                    user_email=user_email,
-                    guard_mode=guard_mode,
-                    db_ready=db_ready,
-                    session_id=selected_id,
-                    history=messages,
+    else:
+        # Top compact chat bar
+        tb1, tb2, tb3 = st.columns([3.4, 1.3, 1.2], gap="small")
+        with tb1:
+            if db_ready and sessions:
+                options = [s["id"] for s in sessions]
+                if selected_id not in options:
+                    options = [None] + options  # type: ignore[list-item]
+                label_map = _build_session_label_map(sessions)
+                label_map[None] = "New Chat (Unsaved)"  # type: ignore[index]
+                p_key = f"session_picker_{active_role}"
+                if st.session_state.get(p_key) not in options:
+                    st.session_state[p_key] = selected_id
+                st.selectbox(
+                    "Recent Chats",
+                    options,
+                    format_func=lambda sid: label_map.get(sid, "Chat"),
+                    key=p_key,
+                    on_change=_on_pick_session,
+                    args=(p_key, role_key, None),
+                    label_visibility="collapsed",
                 )
-            st.rerun()
-
-        user_prompt = st.chat_input(
-            f"Ask a follow-up or new question as {active_role}...",
-            key=f"synapse_chat_input_active_{active_role}",
-        )
-        st.markdown(
-            '<div class="tc-composer-trust">Protected by GuardLLM (Zero PII Stored) · RoleShield Active · Powered by Bloomfire Synapse AI</div>',
-            unsafe_allow_html=True,
-        )
-        if user_prompt and user_prompt.strip():
-            with live_turn_slot:
-                _stream_and_persist_turn(
-                    raw_query=user_prompt.strip(),
-                    active_role=active_role,
-                    user_email=user_email,
-                    guard_mode=guard_mode,
-                    db_ready=db_ready,
-                    session_id=selected_id,
-                    history=messages,
+            else:
+                st.markdown(
+                    f'<span class="tc-pill tc-pill-teal">{html.escape(active_role)} · {html.escape(engine_label)}</span>',
+                    unsafe_allow_html=True,
                 )
-            st.rerun()
+        with tb2:
+            st.button(
+                "+ New Chat",
+                key=f"new_chat_btn_{active_role}",
+                icon=":material/add_comment:",
+                on_click=_on_new_chat,
+                kwargs={
+                    "db_ready": db_ready,
+                    "user_email": user_email,
+                    "active_role": active_role,
+                    "role_key": role_key,
+                },
+                width="stretch",
+            )
+        with tb3:
+            show_sources = True
+            if latest_citations:
+                show_sources = st.toggle(
+                    f"Sources ({len(latest_citations)})",
+                    value=True,
+                    key=f"show_sources_{active_role}",
+                )
+            else:
+                show_sources = False
 
-    if src_col is not None and latest_citations:
-        with src_col:
-            _render_sources_rail(latest_citations)
+        # Active Chat Canvas: 68% Editorial Chat / 32% Sticky Sources Inspector
+        if show_sources and latest_citations:
+            chat_col, src_col = st.columns([0.68, 0.32], gap="large")
+        else:
+            _, chat_col, _ = st.columns([0.08, 0.84, 0.08])
+            src_col = None
+
+        with chat_col:
+            for idx, msg in enumerate(messages):
+                _render_saved_message(msg, idx)
+            live_turn_slot = st.container()
+
+        if src_col is not None and latest_citations:
+            with src_col:
+                _render_sources_rail(latest_citations)
+
+    if pending_prompt:
+        with live_turn_slot:
+            _stream_and_persist_turn(
+                raw_query=pending_prompt,
+                active_role=active_role,
+                user_email=user_email,
+                guard_mode=guard_mode,
+                db_ready=db_ready,
+                session_id=selected_id,
+                history=messages,
+            )
+        st.rerun()
+
+    # Single pinned bottom composer outside st.columns (never unmounts between turns)
+    placeholder = (
+        f"Ask a follow-up or new question as {active_role}..."
+        if messages
+        else f"Ask a CIBIL policy, product, or compliance question as {active_role}..."
+    )
+    user_prompt = st.chat_input(
+        placeholder,
+        key=f"synapse_chat_input_{active_role}",
+    )
+    st.markdown(
+        '<div class="tc-composer-trust">Protected by GuardLLM (Zero PII Stored) · RoleShield Active · Powered by Bloomfire Synapse AI</div>',
+        unsafe_allow_html=True,
+    )
+    if user_prompt and user_prompt.strip():
+        with live_turn_slot:
+            _stream_and_persist_turn(
+                raw_query=user_prompt.strip(),
+                active_role=active_role,
+                user_email=user_email,
+                guard_mode=guard_mode,
+                db_ready=db_ready,
+                session_id=selected_id,
+                history=messages,
+            )
+        st.rerun()

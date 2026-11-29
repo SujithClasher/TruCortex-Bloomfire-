@@ -645,6 +645,19 @@ div.stButton > button:hover {
     vertical-align: 0.06em;
 }
 
+/* Tier 2 General Financial Provenance Banner */
+.tc-tier2-notice {
+    background: #FFFBEB;
+    border: 1px solid #FDE68A;
+    border-left: 3px solid #D97706;
+    color: #92400E;
+    border-radius: 10px;
+    padding: 8px 12px;
+    margin-bottom: 12px;
+    font-size: 0.8rem;
+    line-height: 1.45;
+}
+
 /* Callout variants for RoleShield Block & Out-of-Scope KB Refusal */
 .tc-callout-roleshield {
     background: #FEF2F2;

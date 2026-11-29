@@ -354,15 +354,28 @@ def filter_relevant_chunks(
     return relevant[:max_chunks]
 
 
+def _last_turn_was_financial(history: list[dict[str, Any]] | None) -> bool:
+    """Return True when the most recent assistant message in history was Tier 2 General Financial."""
+    for m in reversed(history or []):
+        if (m.get("sender") or m.get("role")) == "assistant":
+            return m.get("confidence") == "General Financial"
+    return False
+
+
 def route_query_tier(
     query: str,
     chunks: list[dict[str, Any]],
+    history: list[dict[str, Any]] | None = None,
+    raw_query: str | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Route a non-restricted query cleanly across Tier 1 (Internal KB), Tier 2 (Financial), or Tier 3 (Off-topic)."""
     relevant = filter_relevant_chunks(query, chunks)
     if relevant:
         return 1, relevant
-    if is_financial_domain_query(query):
+    if is_financial_domain_query(query) or (raw_query and is_financial_domain_query(raw_query)):
+        return 2, []
+    # Keep Tier 2 follow-ups ("How is it calculated?", "Give examples") in Tier 2
+    if _last_turn_was_financial(history) and _FOLLOWUP_RE.search((raw_query or query or "").strip()):
         return 2, []
     return 3, []
 
