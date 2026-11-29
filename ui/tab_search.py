@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from services import ai_client, guardllm
 from services.embeddings import embed_query
@@ -53,6 +54,58 @@ def _tu_badge_html(size_px: int = 28) -> str:
         )
     cls = "tc-tc-emblem" if size_px >= 40 else "tc-tc-avatar"
     return f'<div class="{cls}">TU</div>'
+
+
+def _scroll_chat_to_bottom(nonce: str | int, *, watch_stream: bool = False) -> None:
+    """Smoothly scroll the chat viewport to the latest message and optionally follow live streaming."""
+    safe_nonce = re.sub(r"[^A-Za-z0-9_-]", "", str(nonce)) or "scroll"
+    watch_js = "true" if watch_stream else "false"
+    html_payload = f"""
+        <!-- tc-scroll:{safe_nonce} -->
+        <script>
+        (function() {{
+            try {{
+                var doc = window.parent.document;
+                var scroller = doc.querySelector('[data-testid="stMain"]')
+                    || doc.querySelector('section.main')
+                    || doc.scrollingElement;
+                function scrollBottom(instant) {{
+                    var anchor = doc.getElementById('tc-chat-bottom-anchor');
+                    if (anchor) {{
+                        anchor.scrollIntoView({{ behavior: instant ? 'auto' : 'smooth', block: 'end' }});
+                    }} else if (scroller) {{
+                        scroller.scrollTo({{ top: scroller.scrollHeight, behavior: instant ? 'auto' : 'smooth' }});
+                    }}
+                }}
+                requestAnimationFrame(function() {{ scrollBottom(false); }});
+                setTimeout(function() {{ scrollBottom(false); }}, 120);
+
+                if ({watch_js}) {{
+                    var userScrolledUp = false;
+                    var onScroll = function() {{
+                        if (!scroller) return;
+                        var dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+                        userScrolledUp = dist > 140;
+                    }};
+                    if (scroller) scroller.addEventListener('scroll', onScroll, {{ passive: true }});
+                    var target = doc.querySelector('[data-testid="stMainBlockContainer"]') || doc.body;
+                    var obs = new MutationObserver(function() {{
+                        if (!userScrolledUp) scrollBottom(true);
+                    }});
+                    obs.observe(target, {{ childList: true, subtree: true, characterData: true }});
+                    setTimeout(function() {{
+                        obs.disconnect();
+                        if (scroller) scroller.removeEventListener('scroll', onScroll);
+                    }}, 18000);
+                }}
+            }} catch (e) {{}}
+        }})();
+        </script>
+        """
+    if hasattr(st, "iframe"):
+        st.iframe(html_payload, height=1)
+    else:
+        components.html(html_payload, height=0)
 
 _DEFAULT_FINANCE_STARTERS = [
     (
@@ -941,6 +994,8 @@ def _stream_and_persist_turn(
     )
 
     live_card_slot = st.empty()
+    st.markdown('<div id="tc-chat-bottom-anchor" style="height:1px;"></div>', unsafe_allow_html=True)
+    scroll_slot = st.empty()
     with live_card_slot.container(border=True):
         live_header_slot = st.empty()
         live_header_slot.markdown(_header_markup(verifying_pill_html), unsafe_allow_html=True)
@@ -954,6 +1009,9 @@ def _stream_and_persist_turn(
         live_body_slot = st.empty()
         live_cites_slot = st.empty()
         live_footer_slot = st.empty()
+
+        with scroll_slot:
+            _scroll_chat_to_bottom(f"start_{int(t_start * 1000)}", watch_stream=True)
 
         # Step 1: GuardLLM deterministic regex check (0 LLM tokens)
         guard = guardllm.check_input(
@@ -1349,6 +1407,9 @@ def _stream_and_persist_turn(
         else:
             src_rail_slot.empty()
 
+    with scroll_slot:
+        _scroll_chat_to_bottom(f"done_{int(time.perf_counter() * 1000)}", watch_stream=False)
+
 
 def _render_sources_rail(
     citations: list[dict[str, Any]],
@@ -1615,6 +1676,12 @@ def _render_search_fragment(active_role: str, user_email: str, guard_mode: str) 
             for idx, msg in enumerate(messages):
                 _render_saved_message(msg, idx, active_role=active_role, user_email=user_email)
             live_turn_slot = st.container()
+            st.markdown('<div id="tc-chat-bottom-anchor" style="height:1px;"></div>', unsafe_allow_html=True)
+            scroll_state_key = f"last_scroll_sig_{active_role}"
+            scroll_sig = f"{selected_id}:{len(messages)}"
+            if messages and not pending_prompt and st.session_state.get(scroll_state_key) != scroll_sig:
+                st.session_state[scroll_state_key] = scroll_sig
+                _scroll_chat_to_bottom(f"hist_{len(messages)}_{int(time.time() * 1000)}")
 
     if pending_prompt:
         with live_turn_slot:

@@ -275,7 +275,9 @@ def delete_document(doc_id: str, storage_path: str | None = None) -> None:
                 cl.storage.from_(BUCKET_NAME).remove([storage_path])
             except Exception:
                 pass
-        cl.table("documents").delete().eq("id", doc_id).execute()
+        res = cl.table("documents").delete().eq("id", doc_id).execute()
+        if not res.data:
+            raise PermissionError(f"Delete blocked or no matching document row: {doc_id}")
 
     _run_write_op(_do_delete)
     clear_document_caches()
@@ -567,8 +569,7 @@ def fetch_impact_alerts(status: str | None = None) -> list[dict[str, Any]]:
 
 def insert_impact_alert(alert: dict[str, Any]) -> dict[str, Any]:
     """Insert a new Impact Radar alert."""
-    client = get_client(get_active_token())
-    res = client.table("impact_alerts").insert(alert).execute()
+    res = _run_write_op(lambda cl: cl.table("impact_alerts").insert(alert).execute())
     clear_alert_caches()
     return res.data[0] if res.data else alert
 
@@ -577,18 +578,13 @@ def update_impact_alert(alert_id: str, status: str, reviewed_by: str) -> dict[st
     """Confirm or dismiss an Impact Radar alert (Human Gate)."""
     from datetime import datetime, timezone
 
-    client = get_client(get_active_token())
-    res = (
-        client.table("impact_alerts")
-        .update(
-            {
-                "status": status,
-                "reviewed_by": reviewed_by,
-                "reviewed_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-        .eq("id", alert_id)
-        .execute()
+    payload = {
+        "status": status,
+        "reviewed_by": reviewed_by,
+        "reviewed_at": datetime.now(timezone.utc).isoformat(),
+    }
+    res = _run_write_op(
+        lambda cl: cl.table("impact_alerts").update(payload).eq("id", alert_id).execute()
     )
     clear_alert_caches()
     return res.data[0] if res.data else {}
@@ -629,7 +625,9 @@ def delete_schema_dictionary(schema_id: str, storage_path: str | None = None) ->
                 cl.storage.from_(BUCKET_NAME).remove([storage_path])
             except Exception:
                 pass
-        cl.table("schema_dictionaries").delete().eq("id", schema_id).execute()
+        res = cl.table("schema_dictionaries").delete().eq("id", schema_id).execute()
+        if not res.data:
+            raise PermissionError(f"Delete blocked or no matching schema row: {schema_id}")
 
     _run_write_op(_do_delete)
     clear_schema_caches()
