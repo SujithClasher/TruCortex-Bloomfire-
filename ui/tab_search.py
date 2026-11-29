@@ -210,6 +210,7 @@ def _render_ai_usage_bar_html(
     streaming: bool = False,
     is_guide: bool = False,
     model_hint: str = "",
+    out_cap: int = 300,
 ) -> str:
     """Build a compact inline AI Usage pill with a mini progress bar."""
     if streaming:
@@ -218,7 +219,7 @@ def _render_ai_usage_bar_html(
             '<div class="tc-ai-usage-wrap">'
             '<span class="tc-ai-usage-label">AI Usage</span>'
             '<div class="tc-ai-usage-track"><div class="tc-ai-usage-fill-live"></div></div>'
-            f'<span class="tc-ai-usage-meta">Streaming{hint} · 300 out cap</span>'
+            f'<span class="tc-ai-usage-meta">Streaming{hint} · {out_cap} out cap</span>'
             "</div>"
         )
 
@@ -327,15 +328,23 @@ def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
 
     # Editorial Assistant Card (Claude-inspired)
     all_approved = bool(cits) and all(c.get("doc_status") == "Approved" for c in cits)
-    approval_label = (
-        "Synapse AI Guide"
-        if conf == "Guide"
-        else ("Owner Approved" if all_approved else "Includes Docs Under Review")
-    )
-    footer_parts = [approval_label]
-    if conf != "Guide":
-        footer_parts.append(f"Confidence: {conf}")
-        footer_parts.append(provider_used)
+    if conf == "Guide":
+        badge_cls = "tc-pill-green"
+        approval_label = "Synapse AI Guide"
+        footer_parts = [approval_label]
+    elif conf == "General Financial":
+        badge_cls = "tc-pill-amber"
+        approval_label = "General Financial Intelligence · Not from Internal CIBIL Docs"
+        footer_parts = ["General Financial Intelligence", provider_used]
+    elif all_approved:
+        badge_cls = "tc-pill-green"
+        approval_label = "Owner Approved · Internal CIBIL KB"
+        footer_parts = [approval_label, f"Confidence: {conf}", provider_used]
+    else:
+        badge_cls = "tc-pill-amber"
+        approval_label = "Includes Docs Under Review · Internal CIBIL KB"
+        footer_parts = [approval_label, f"Confidence: {conf}", provider_used]
+
     if lat_s > 0:
         footer_parts.append(f"{lat_s:.1f}s")
     footer_text = " · ".join(footer_parts)
@@ -349,7 +358,7 @@ def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
                     {_tu_badge_html(28)}
                     <strong style="color:#063B5C; font-size:0.92rem;">Synapse AI</strong>
                 </div>
-                <span class="tc-pill tc-pill-green" style="margin:0;">{html.escape(approval_label)}</span>
+                <span class="tc-pill {badge_cls}" style="margin:0;">{html.escape(approval_label)}</span>
             </div>
             """,
             unsafe_allow_html=True,
@@ -501,10 +510,10 @@ def _stream_and_persist_turn(
                 if str(sc.get("chunk_id")) not in existing_ids:
                     chunks.insert(0, sc)
 
-        relevant_chunks = ai_client.filter_relevant_chunks(search_query, chunks)
-        st.write("✓ RoleShield + Hybrid Retrieval")
+        route_tier, relevant_chunks = ai_client.route_query_tier(search_query, chunks)
+        st.write("✓ RoleShield + 3-Tier Enterprise Router")
 
-        if not relevant_chunks:
+        if route_tier == 3:
             total_ms = int((time.perf_counter() - t_start) * 1000)
             status_box.update(label="Out of Scope · 0 Answer Tokens", state="complete", expanded=False)
             insert_audit_log(
@@ -512,7 +521,7 @@ def _stream_and_persist_turn(
                 user_role=active_role,
                 action_type="KB_GATE_BLOCK",
                 masked_input=guard.masked_text[:300],
-                details="KB Gate · 0 answer tokens (no relevant CIBIL knowledge match)",
+                details="Tier 3 Off-Topic Refusal · 0 answer tokens",
                 latency_ms=total_ms,
             )
             _persist_turn(
@@ -521,7 +530,7 @@ def _stream_and_persist_turn(
                 active_role=active_role,
                 session_id=session_id,
                 masked_user_text=guard.masked_text,
-                assistant_text=ai_client.KB_GATE_REFUSAL_MESSAGE,
+                assistant_text=ai_client.OFF_TOPIC_REFUSAL_MESSAGE,
                 citations=[],
                 confidence="Out of Scope",
                 tokens_used=rewrite_tokens,
@@ -534,13 +543,21 @@ def _stream_and_persist_turn(
             st.error("Synapse AI service is not configured yet.")
             return
 
-        st.write("✓ Synapse AI Grounded Synthesis")
         verify_sec = time.perf_counter() - t_start
-        status_box.update(
-            label=f"Verified in {verify_sec:.1f}s · {len(relevant_chunks)} Approved Source(s)",
-            state="complete",
-            expanded=False,
-        )
+        if route_tier == 1:
+            st.write("✓ Tier 1 · Internal Approved CIBIL KB")
+            status_box.update(
+                label=f"Verified in {verify_sec:.1f}s · {len(relevant_chunks)} Approved Source(s)",
+                state="complete",
+                expanded=False,
+            )
+        else:
+            st.write("✓ Tier 2 · General Financial & Bureau Intelligence")
+            status_box.update(
+                label=f"Verified in {verify_sec:.1f}s · Financial Intelligence Mode",
+                state="complete",
+                expanded=False,
+            )
 
     # Render user bubble + live streaming editorial card immediately
     st.markdown(
@@ -549,6 +566,15 @@ def _stream_and_persist_turn(
     )
 
     stream_meta: dict[str, Any] = {}
+    is_tier2 = route_tier == 2
+    stream_pill = (
+        '<span class="tc-pill tc-pill-amber" style="margin:0;">General Financial Intelligence · Not from Internal CIBIL Docs</span>'
+        if is_tier2
+        else '<span class="tc-pill tc-pill-green" style="margin:0;">Owner Approved · Internal CIBIL KB</span>'
+    )
+    stream_model_tier = "primary" if is_tier2 else "fast"
+    stream_out_cap = 450 if is_tier2 else 300
+
     with st.container(border=True):
         st.markdown(
             f"""
@@ -557,7 +583,7 @@ def _stream_and_persist_turn(
                     {_tu_badge_html(28)}
                     <strong style="color:#063B5C; font-size:0.92rem;">Synapse AI</strong>
                 </div>
-                <span class="tc-pill tc-pill-teal" style="margin:0;">Streaming...</span>
+                {stream_pill}
             </div>
             """,
             unsafe_allow_html=True,
@@ -566,39 +592,61 @@ def _stream_and_persist_turn(
         live_usage_slot.markdown(
             _render_ai_usage_bar_html(
                 streaming=True,
-                model_hint=ai_client.get_model_id("fast"),
+                model_hint=ai_client.get_model_id(stream_model_tier),
+                out_cap=stream_out_cap,
             ),
             unsafe_allow_html=True,
         )
-        raw_streamed = st.write_stream(
-            ai_client.stream_answer(
-                search_query,
-                relevant_chunks,
-                history=history,
-                user_role=active_role,
-                meta_out=stream_meta,
+        if is_tier2:
+            raw_streamed = st.write_stream(
+                ai_client.stream_financial_answer(
+                    search_query,
+                    history=history,
+                    user_role=active_role,
+                    meta_out=stream_meta,
+                )
             )
-        )
+        else:
+            raw_streamed = st.write_stream(
+                ai_client.stream_answer(
+                    search_query,
+                    relevant_chunks,
+                    history=history,
+                    user_role=active_role,
+                    meta_out=stream_meta,
+                )
+            )
         stream_tokens_done = rewrite_tokens + int(stream_meta.get("tokens_used", 0))
         live_usage_slot.markdown(
             _render_ai_usage_bar_html(stream_tokens_done, streaming=False),
             unsafe_allow_html=True,
         )
 
-    finalized = (
-        stream_meta.get("cached_result")
-        or stream_meta.get("finalized_result")
-        or ai_client.finalize_qa_answer(
-            search_query,
-            str(raw_streamed or ""),
-            stream_meta.get("ordered_chunks") or relevant_chunks,
-            latency_ms=int((time.perf_counter() - t_start) * 1000),
-            tokens_used=int(stream_meta.get("tokens_used", 0)),
-            cached=bool(stream_meta.get("cached", False)),
-            model_id=str(stream_meta.get("model", "")),
-            provider_used=str(stream_meta.get("provider_used", "Groq")),
+    if is_tier2:
+        finalized = stream_meta.get("cached_result") or stream_meta.get("finalized_result") or {
+            "answer": str(raw_streamed or ""),
+            "citations": [],
+            "confidence": "General Financial",
+            "refused": False,
+            "tokens_used": int(stream_meta.get("tokens_used", 0)),
+            "cached": bool(stream_meta.get("cached", False)),
+            "provider_used": str(stream_meta.get("provider_used", "Groq")),
+        }
+    else:
+        finalized = (
+            stream_meta.get("cached_result")
+            or stream_meta.get("finalized_result")
+            or ai_client.finalize_qa_answer(
+                search_query,
+                str(raw_streamed or ""),
+                stream_meta.get("ordered_chunks") or relevant_chunks,
+                latency_ms=int((time.perf_counter() - t_start) * 1000),
+                tokens_used=int(stream_meta.get("tokens_used", 0)),
+                cached=bool(stream_meta.get("cached", False)),
+                model_id=str(stream_meta.get("model", "")),
+                provider_used=str(stream_meta.get("provider_used", "Groq")),
+            )
         )
-    )
 
     total_ms = int((time.perf_counter() - t_start) * 1000)
     total_tokens = rewrite_tokens + int(finalized.get("tokens_used", 0))
@@ -608,12 +656,13 @@ def _stream_and_persist_turn(
         if finalized.get("cached")
         else f"Tokens used: {total_tokens}"
     )
+    tier_note = "Tier 2 General Financial" if is_tier2 else f"{len(finalized['citations'])} cited source(s)"
     insert_audit_log(
         user_email=user_email,
         user_role=active_role,
         action_type="SEARCH",
         masked_input=guard.masked_text[:300],
-        details=f"Engine: {provider_used} · {token_note} · {len(finalized['citations'])} cited source(s) [Confidence: {finalized['confidence']}]",
+        details=f"Engine: {provider_used} · {token_note} · {tier_note} [Confidence: {finalized['confidence']}]",
         latency_ms=total_ms,
     )
 
@@ -700,8 +749,8 @@ def render_search_tab(active_role: str, user_email: str, guard_mode: str) -> Non
 
     latest_citations: list[dict[str, Any]] = []
     for m in reversed(messages):
-        if m.get("sender") == "assistant" and m.get("citations_json"):
-            latest_citations = m["citations_json"]
+        if m.get("sender") == "assistant":
+            latest_citations = m.get("citations_json") or []
             break
 
     # Show GuardLLM notice if the last prompt masked or blocked PII

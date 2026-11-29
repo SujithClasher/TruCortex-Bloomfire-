@@ -34,15 +34,16 @@ REFUSAL_MESSAGE = (
     "No approved document in your access scope answers this question. "
     "Please verify with the document owner."
 )
-KB_GATE_REFUSAL_MESSAGE = (
-    "No approved document in TransUnion CIBIL's knowledge base covers this question. "
-    "Please ask about approved CIBIL products (CIR, CV CMR), SOPs, policies, or schemas."
+OFF_TOPIC_REFUSAL_MESSAGE = (
+    "I'm scoped to TransUnion CIBIL knowledge, credit bureaus, banking, RBI guidelines, and analytics. "
+    "Try asking about CV CMR, CIR v5.0, MFI Score, or credit risk metrics."
 )
+KB_GATE_REFUSAL_MESSAGE = OFF_TOPIC_REFUSAL_MESSAGE
 GREETING_RESPONSE = (
     "Welcome to **TruCortex + Bloomfire** for TransUnion CIBIL. Here are 3 topics you can ask about:\n"
     "- **Product & Sales:** *\"Which CV CMR pitch & rank scale is approved for today's lender call?\"*\n"
     "- **Policies & Operations:** *\"What are the CIR v5.0 dispute resolution steps?\"*\n"
-    "- **Analytics & Data Maps:** Use **SchemaLens** to view `1:N` Join Checks and generate Safe SQL."
+    "- **Financial & Bureau Intelligence:** *\"What is MFI Score?\"* or *\"Explain DPD and NPA in credit reports.\"*"
 )
 
 _GREETING_RE = re.compile(
@@ -57,13 +58,38 @@ _FOLLOWUP_RE = re.compile(
 
 _SLIDE_REF_RE = re.compile(r"\b(?:slide|page)\s+(\d+)\b", re.IGNORECASE)
 
+_FINANCE_DOMAIN_RE = re.compile(
+    r"\b(?:"
+    r"cibil|transunion|crif|experian|equifax|mfi|cmr|cir|bureau|credit\s+score|credit\s+report|"
+    r"credit\s+history|creditworthiness|credit\s+limit|credit\s+line|credit\s+utilization|"
+    r"credit\s+risk|credit\s+card|thin[\s-]file|ntc|new[\s-]to[\s-]credit|tradeline|trade[\s-]line|"
+    r"enquiry|enquiries|inquiry|inquiries|dpd|days\s+past\s+due|npa|non[\s-]performing|"
+    r"ltv|loan[\s-]to[\s-]value|foir|dti|emi|loan|loans|lending|lender|lenders|borrower|"
+    r"underwriting|default|delinquen\w*|written[\s-]off|write[\s-]off|settlement|restructur\w*|"
+    r"provisioning|moratorium|collateral|guarantor|co[\s-]applicant|overdue|repayment|"
+    r"interest\s+rate|apr|irr|sanction|disburse\w*|origination|los|lms|stp|"
+    r"rbi|reserve\s+bank|sebi|nabard|sidbi|nbfc|nbfcs|bank|banks|banking|msme|msmes|sme|"
+    r"shg|jlg|microfinance|commercial\s+loan|retail\s+loan|home\s+loan|personal\s+loan|"
+    r"auto\s+loan|working\s+capital|overdraft|cash\s+credit|kcc|mudra|kyc|ckyc|ekyc|"
+    r"pan|aadhaar|account\s+aggregator|fintech|basel|ecl|ifrs|"
+    r"spark\s+sql|sql|data\s+dictionary|pre[\s-]aggregat\w*|roe|roa|ebitda|dscr|icr|"
+    r"debt\s+ratio|current\s+ratio|financial\s+ratio\w*|portfolio|vintage|attrition|roll\s+rate|"
+    r"pd|lgd|ead|scorecard|gini|ks\s+statistic|psi|arrear\w*|sma[\s-]?[012]?|par\b|"
+    r"recovery|collection\w*|compliance|aml|repo\s+rate|crr|slr|inflation|bond\w*|equity|"
+    r"balance\s+sheet|cash\s+flow|liquidity|solvency|capital\s+adequacy|chargeback|fraud|"
+    r"finance|financial|mortgage|dispute|sla|scoring|score\s+band"
+    r")\b",
+    re.IGNORECASE,
+)
+
 _STOPWORDS = {
     "a", "an", "the", "is", "are", "was", "were", "what", "which", "who", "whom",
     "where", "when", "why", "how", "in", "on", "at", "to", "for", "of", "and",
     "or", "with", "by", "from", "about", "me", "my", "our", "we", "you", "your",
     "today", "todays", "show", "tell", "give", "please", "can", "could", "does",
     "do", "did", "be", "been", "being", "as", "into", "this", "that", "these",
-    "won", "write", "make", "tell",
+    "won", "write", "make", "explain", "define", "meaning", "overview", "difference",
+    "between", "compare", "versus", "vs",
 }
 
 _LOCAL_QA_CACHE: dict[tuple[str, str, str, tuple[str, ...]], tuple[float, dict[str, Any]]] = {}
@@ -278,14 +304,22 @@ def rewrite_followup_query(
         return _deterministic_followup_stitch(query, trimmed), 0
 
 
+def is_financial_domain_query(query: str) -> bool:
+    """Return True when a query falls within credit bureau, banking, RBI, risk, lending, or analytics."""
+    text = (query or "").strip()
+    if not text:
+        return False
+    return bool(_FINANCE_DOMAIN_RE.search(text))
+
+
 def filter_relevant_chunks(
     query: str,
     chunks: list[dict[str, Any]],
-    min_similarity: float = 0.42,
-    semantic_pass_similarity: float = 0.52,
+    min_similarity: float = 0.38,
+    semantic_pass_similarity: float = 0.65,
     max_chunks: int = 3,
 ) -> list[dict[str, Any]]:
-    """Zero-token Knowledge-Base relevance gate."""
+    """Tier 1 Knowledge-Base gate: passes chunks with FTS hit, strong keyword overlap, or high cosine."""
     if not chunks:
         return []
     q_tokens = [
@@ -295,15 +329,33 @@ def filter_relevant_chunks(
     relevant: list[dict[str, Any]] = []
     for ch in chunks:
         sim = float(ch.get("similarity", 0.0))
-        if sim < min_similarity:
-            continue
         rrf = float(ch.get("rrf_score", 0.0))
-        content_lower = (ch.get("content") or "").lower()
         has_fts = rrf > 0.0167
-        has_kw = any(t in content_lower for t in q_tokens) if q_tokens else False
-        if has_fts or has_kw or sim >= semantic_pass_similarity:
+        if not has_fts and sim < min_similarity:
+            continue
+        content_lower = (ch.get("content") or "").lower()
+        kw_hits = sum(1 for t in q_tokens if t in content_lower) if q_tokens else 0
+        kw_ratio = (kw_hits / len(q_tokens)) if q_tokens else 0.0
+        strong_kw = (
+            (len(q_tokens) == 1 and kw_hits == 1)
+            or (kw_hits >= 2 and kw_ratio >= 0.55)
+        )
+        if has_fts or strong_kw or sim >= semantic_pass_similarity:
             relevant.append(ch)
     return relevant[:max_chunks]
+
+
+def route_query_tier(
+    query: str,
+    chunks: list[dict[str, Any]],
+) -> tuple[int, list[dict[str, Any]]]:
+    """Route a non-restricted query cleanly across Tier 1 (Internal KB), Tier 2 (Financial), or Tier 3 (Off-topic)."""
+    relevant = filter_relevant_chunks(query, chunks)
+    if relevant:
+        return 1, relevant
+    if is_financial_domain_query(query):
+        return 2, []
+    return 3, []
 
 
 def _extract_json(raw_text: str) -> dict[str, Any]:
@@ -386,9 +438,13 @@ def _build_qa_messages(
 
     system_prompt = (
         f"You are Synapse AI for TransUnion CIBIL ({user_role}). "
-        "Answer ONLY from sources [1]-[3] in 3-5 crisp bullets or 2-3 short sentences. "
-        "Cite [1], [2] after facts. Never add outside knowledge. "
-        f'Flag Outdated/Under Review sources. If unsupported, reply exactly: "{REFUSAL_MESSAGE}"'
+        "Write in clean, executive Claude style using ONLY facts from sources [1]-[3].\n"
+        "Formatting rules:\n"
+        "- Give the direct answer first (no filler like 'Based on the provided context').\n"
+        "- Use crisp Markdown bullets (`- **Bold lead-in:** concise explanation`), one bullet per line.\n"
+        "- Use a compact Markdown table when comparing 2+ tiers, ranks, or versions.\n"
+        "- Cite [1], [2] immediately after facts. Never add outside knowledge.\n"
+        f'- Flag Outdated or Under Review sources explicitly. If unsupported, reply exactly: "{REFUSAL_MESSAGE}"'
     )
     history_block = ""
     if chat_history:
@@ -478,17 +534,24 @@ def finalize_qa_answer(
     }
 
 
-def _stream_groq(messages: list[dict[str, str]], meta_out: dict[str, Any]) -> Iterator[str]:
+def _stream_groq(
+    messages: list[dict[str, str]],
+    meta_out: dict[str, Any],
+    *,
+    tier: str = "fast",
+    temperature: float = 0.05,
+    max_tokens: int = 300,
+) -> Iterator[str]:
     client = _get_groq_client()
-    model_id = get_model_id("fast", provider="groq")
+    model_id = get_model_id(tier, provider="groq")
     extra = _model_extra_kwargs(model_id)
     meta_out["model"] = model_id
     try:
         stream = client.chat.completions.create(
             model=model_id,
             messages=messages,
-            temperature=0.05,
-            max_tokens=300,
+            temperature=temperature,
+            max_tokens=max_tokens,
             stream=True,
             stream_options={"include_usage": True},
             **extra,
@@ -497,8 +560,8 @@ def _stream_groq(messages: list[dict[str, str]], meta_out: dict[str, Any]) -> It
         stream = client.chat.completions.create(
             model=model_id,
             messages=messages,
-            temperature=0.05,
-            max_tokens=300,
+            temperature=temperature,
+            max_tokens=max_tokens,
             stream=True,
             **extra,
         )
@@ -512,6 +575,167 @@ def _stream_groq(messages: list[dict[str, str]], meta_out: dict[str, Any]) -> It
             text = getattr(delta, "content", None) if delta else None
             if text:
                 yield text
+
+
+def _build_financial_messages(
+    query: str,
+    user_role: str,
+    chat_history: list[dict[str, str]] | None = None,
+) -> list[dict[str, str]]:
+    """Build Tier 2 General Financial / Credit Bureau / RBI Intelligence prompt."""
+    system_prompt = (
+        f"You are Synapse AI, a senior credit-bureau and banking intelligence advisor for TransUnion CIBIL ({user_role}). "
+        "The user asked a general financial, credit bureau, banking, RBI, risk, or analytics question not covered by an internal document.\n"
+        "Respond with executive Claude-style clarity:\n"
+        "1. Start immediately with a crisp 1-2 sentence plain-English definition (no robotic filler).\n"
+        "2. Follow with 3-4 clean Markdown bullet points (`- **Bold lead-in:** explanation`, one bullet per line) "
+        "covering how it works, typical score/metric ranges or thresholds, and why lenders/analysts care.\n"
+        "3. Include a compact Markdown comparison table if the user compares two concepts.\n"
+        "4. End with one short italic line noting to verify against internal TransUnion CIBIL product specs before sharing externally.\n"
+        "NEVER fabricate internal [1] or [2] document citations."
+    )
+    history_block = ""
+    if chat_history:
+        history_block = (
+            "Recent Chat:\n"
+            + "\n".join(f"{m['sender'].title()}: {m['content']}" for m in chat_history)
+            + "\n\n"
+        )
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": f"{history_block}Q: {query}"},
+    ]
+
+
+def stream_financial_answer(
+    query: str,
+    history: list[dict[str, Any]] | None = None,
+    user_role: str = "Product",
+    meta_out: dict[str, Any] | None = None,
+    use_cache: bool = True,
+) -> Iterator[str]:
+    """Stream Tier 2 general financial intelligence answer from primary Groq model."""
+    t0 = time.perf_counter()
+    meta = meta_out if meta_out is not None else {}
+    trimmed_history = format_chat_history(history or [], max_turns=3, max_chars=250)
+    history_sig = "|".join(f"{m['sender']}:{m['content'][:60]}" for m in trimmed_history)
+    norm_q = re.sub(r"\s+", " ", (query or "").strip().lower())
+    cache_key = (norm_q, user_role, "groq_fin", (history_sig,))
+
+    meta["ordered_chunks"] = []
+
+    if use_cache:
+        now = time.time()
+        entry = _LOCAL_QA_CACHE.get(cache_key)
+        if entry and (now - entry[0]) < _LOCAL_CACHE_TTL_SEC:
+            cached_res = dict(entry[1])
+            meta.update(
+                {
+                    "tokens_used": 0,
+                    "cached": True,
+                    "model": cached_res.get("model", ""),
+                    "provider_used": cached_res.get("provider_used", "Groq"),
+                    "latency_ms": 1,
+                    "cached_result": cached_res,
+                }
+            )
+            words = (cached_res.get("answer") or "").split(" ")
+            for i in range(0, len(words), 4):
+                piece = " ".join(words[i : i + 4])
+                if i + 4 < len(words):
+                    piece += " "
+                yield piece
+            return
+
+    messages = _build_financial_messages(query, user_role, chat_history=trimmed_history)
+    collected: list[str] = []
+    meta["provider_used"] = "Groq"
+    meta["cached"] = False
+
+    for tok in _stream_groq(messages, meta, tier="primary", temperature=0.2, max_tokens=450):
+        collected.append(tok)
+        yield tok
+
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    answer = "".join(collected).strip() or OFF_TOPIC_REFUSAL_MESSAGE
+    if not meta.get("tokens_used"):
+        prompt_chars = sum(len(m["content"]) for m in messages)
+        meta["tokens_used"] = max(1, (prompt_chars + len(answer)) // 4)
+    meta["latency_ms"] = latency_ms
+
+    finalized = {
+        "answer": answer,
+        "citations": [],
+        "confidence": "General Financial",
+        "refused": False,
+        "tier": 2,
+        "top_similarity": 0.0,
+        "latency_ms": latency_ms,
+        "tokens_used": int(meta["tokens_used"]),
+        "cached": False,
+        "model": str(meta.get("model", "")),
+        "provider_used": "Groq",
+    }
+    meta["finalized_result"] = finalized
+
+    if use_cache:
+        if len(_LOCAL_QA_CACHE) >= _LOCAL_CACHE_MAX:
+            oldest_key = min(_LOCAL_QA_CACHE, key=lambda k: _LOCAL_QA_CACHE[k][0])
+            _LOCAL_QA_CACHE.pop(oldest_key, None)
+        _LOCAL_QA_CACHE[cache_key] = (time.time(), dict(finalized))
+
+
+def answer_general_financial(
+    query: str,
+    user_role: str = "Product",
+    chat_history: list[dict[str, Any]] | None = None,
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    """Synchronously generate a Tier 2 general financial / credit-bureau answer."""
+    t0 = time.perf_counter()
+    trimmed_history = format_chat_history(chat_history or [], max_turns=3, max_chars=250)
+    history_sig = "|".join(f"{m['sender']}:{m['content'][:60]}" for m in trimmed_history)
+    norm_q = re.sub(r"\s+", " ", (query or "").strip().lower())
+    cache_key = (norm_q, user_role, "groq_fin", (history_sig,))
+
+    if use_cache:
+        now = time.time()
+        entry = _LOCAL_QA_CACHE.get(cache_key)
+        if entry and (now - entry[0]) < _LOCAL_CACHE_TTL_SEC:
+            cached_res = dict(entry[1])
+            cached_res["cached"] = True
+            cached_res["tokens_used"] = 0
+            cached_res["latency_ms"] = 1
+            return cached_res
+
+    messages = _build_financial_messages(query, user_role, chat_history=trimmed_history)
+    answer, tokens_used, model_id, provider_used = _call_with_fallback(
+        tier="primary",
+        messages=messages,
+        temperature=0.2,
+        max_tokens=450,
+        json_mode=False,
+    )
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    result = {
+        "answer": (answer or "").strip(),
+        "citations": [],
+        "confidence": "General Financial",
+        "refused": False,
+        "tier": 2,
+        "top_similarity": 0.0,
+        "latency_ms": latency_ms,
+        "tokens_used": tokens_used,
+        "cached": False,
+        "model": model_id,
+        "provider_used": provider_used,
+    }
+    if use_cache:
+        if len(_LOCAL_QA_CACHE) >= _LOCAL_CACHE_MAX:
+            oldest_key = min(_LOCAL_QA_CACHE, key=lambda k: _LOCAL_QA_CACHE[k][0])
+            _LOCAL_QA_CACHE.pop(oldest_key, None)
+        _LOCAL_QA_CACHE[cache_key] = (time.time(), dict(result))
+    return result
 
 
 def stream_answer(

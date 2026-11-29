@@ -571,6 +571,48 @@ div.stButton > button:hover {
     line-height: 1.68;
     color: #0F2537;
 }
+/* Crisp Markdown typography & tables inside editorial assistant cards */
+.stMarkdown p {
+    line-height: 1.65;
+    margin-bottom: 0.65rem;
+}
+.stMarkdown ul, .stMarkdown ol {
+    padding-left: 1.35rem;
+    margin: 0.35rem 0 0.75rem 0;
+}
+.stMarkdown li {
+    margin-bottom: 0.38rem;
+    line-height: 1.6;
+}
+.stMarkdown table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0.6rem 0 0.9rem 0;
+    font-size: 0.88rem;
+    border-radius: 10px;
+    overflow: hidden;
+    border: 1px solid #E2E8F0;
+}
+.stMarkdown th {
+    background: #F1F6FA;
+    color: #063B5C;
+    font-weight: 700;
+    text-align: left;
+    padding: 8px 12px;
+    border-bottom: 1.5px solid #CBD5E1;
+}
+.stMarkdown td {
+    padding: 8px 12px;
+    border-bottom: 1px solid #E2E8F0;
+    color: #0F2537;
+}
+.stMarkdown code {
+    background: #F1F5F9;
+    color: #063B5C;
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-size: 0.85em;
+}
 .tc-assistant-header {
     display: flex;
     align-items: center;

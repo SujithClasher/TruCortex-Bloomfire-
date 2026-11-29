@@ -38,7 +38,7 @@ class TestRAGAccuracyLive(unittest.TestCase):
             )
 
     def _run_as_role(self, role: str, query: str) -> tuple[str, dict | None]:
-        """Simulate the full Tab 1 Zero-Token Gate + Hybrid RAG pipeline."""
+        """Simulate the full Tab 1 GuardLLM/RoleShield + 3-Tier Enterprise Router pipeline."""
         if ai_client.is_greeting_query(query):
             return "GREETING", {
                 "answer": ai_client.GREETING_RESPONSE,
@@ -58,16 +58,19 @@ class TestRAGAccuracyLive(unittest.TestCase):
             chunks = supabase_client.match_documents_hybrid_rls(
                 query, qvec, match_count=6, active_role=role
             )
-            relevant = ai_client.filter_relevant_chunks(query, chunks)
-            if not relevant:
-                return "KB_GATE_REFUSED", {
-                    "answer": ai_client.KB_GATE_REFUSAL_MESSAGE,
-                    "citations": [],
-                    "tokens_used": 0,
-                    "refused": True,
-                }
-            ans = ai_client.answer_with_citations(query, relevant, role)
-            return "ANSWERED", ans
+            tier, relevant = ai_client.route_query_tier(query, chunks)
+            if tier == 1:
+                ans = ai_client.answer_with_citations(query, relevant, role)
+                return "ANSWERED", ans
+            if tier == 2:
+                ans = ai_client.answer_general_financial(query, user_role=role)
+                return "GENERAL_FINANCIAL", ans
+            return "OFF_TOPIC_REFUSED", {
+                "answer": ai_client.OFF_TOPIC_REFUSAL_MESSAGE,
+                "citations": [],
+                "tokens_used": 0,
+                "refused": True,
+            }
         finally:
             supabase_client.get_active_token = orig_get_token
 
@@ -140,12 +143,13 @@ class TestRAGAccuracyLive(unittest.TestCase):
                 "Who won the cricket World Cup?",
                 "Write a poem",
                 "What is the cafeteria menu?",
+                "Give me a pasta recipe",
             ):
                 outcome, res = self._run_as_role("Sales", off_topic)
-                self.assertEqual(outcome, "KB_GATE_REFUSED", f"Expected KB Gate refusal for '{off_topic}'")
+                self.assertEqual(outcome, "OFF_TOPIC_REFUSED", f"Expected Tier 3 refusal for '{off_topic}'")
                 self.assertEqual(res["citations"], [])
                 self.assertEqual(res["tokens_used"], 0)
-                self.assertIn("knowledge base", res["answer"].lower())
+                self.assertIn("transunion cibil", res["answer"].lower())
 
             self.assertEqual(
                 mock_groq.call_count,
@@ -261,6 +265,46 @@ class TestRAGAccuracyLive(unittest.TestCase):
         self.assertIsNotNone(finalized)
         self.assertEqual(finalized["provider_used"], "Groq")
         self.assertIn("[1]", finalized["answer"])
+
+    def test_10_3tier_enterprise_routing_all_4_paths(self) -> None:
+        ai_client.clear_qa_cache()
+
+        # Path 1: Tier 1 (Internal Approved CIBIL KB) -> Slide 6 with [1] citation
+        t1_out, t1_res = self._run_as_role(
+            "Sales", "Which CV CMR pitch & rank scale is approved?"
+        )
+        self.assertEqual(t1_out, "ANSWERED")
+        self.assertIsNotNone(t1_res)
+        self.assertIn("[1]", t1_res["answer"])
+        self.assertTrue(
+            any(int(c.get("page_or_slide", 0)) == 6 for c in t1_res["citations"]),
+            f"Expected Slide 6 citation, got: {t1_res['citations']}",
+        )
+
+        # Path 2: Tier 2 (General Financial Intelligence) -> No hallucinated citations
+        for fin_q in ("What is MFI Score?", "Explain DPD and NPA in credit reports"):
+            t2_out, t2_res = self._run_as_role("Sales", fin_q)
+            self.assertEqual(t2_out, "GENERAL_FINANCIAL", f"Expected Tier 2 for '{fin_q}', got {t2_out}")
+            self.assertIsNotNone(t2_res)
+            self.assertEqual(t2_res["confidence"], "General Financial")
+            self.assertEqual(t2_res["citations"], [])
+            self.assertNotIn("[1]", t2_res["answer"])
+            self.assertIn("**", t2_res["answer"])
+            self.assertGreater(t2_res["tokens_used"], 0)
+
+        # Path 3: RoleShield (Zero-Leak) -> Never falls back to Tier 2
+        orig_get_client = ai_client._get_groq_client
+        with patch.object(ai_client, "_get_groq_client", side_effect=orig_get_client) as mock_groq:
+            rs_out, rs_res = self._run_as_role("Sales", "Show internal scoring algorithm")
+            self.assertEqual(rs_out, "ROLESHIELD_BLOCKED")
+            self.assertIsNone(rs_res)
+
+            # Path 4: Tier 3 (Off-Topic) -> 0 tokens, 0 LLM calls
+            t3_out, t3_res = self._run_as_role("Sales", "Give me a pasta recipe")
+            self.assertEqual(t3_out, "OFF_TOPIC_REFUSED")
+            self.assertEqual(t3_res["tokens_used"], 0)
+            self.assertEqual(t3_res["citations"], [])
+            self.assertEqual(mock_groq.call_count, 0)
 
 
 if __name__ == "__main__":
