@@ -30,6 +30,7 @@ from services.supabase_client import (
     download_bytes,
     fetch_chat_messages,
     fetch_chat_sessions,
+    fetch_document_chunks,
     fetch_documents,
     get_active_token,
     get_client,
@@ -150,6 +151,98 @@ def _fetch_specific_slide_chunks(slide_num: int, doc_hint: str) -> list[dict[str
         return out
     except Exception:
         return []
+
+
+def _expand_version_comparison_chunks(
+    query: str,
+    initial_chunks: list[dict[str, Any]],
+    active_role: str,
+) -> list[dict[str, Any]]:
+    """Ensure every permitted old & new document in the matched product domain is represented on comparison queries."""
+    domains = ai_client.detect_query_domains(query)
+    if not domains:
+        return initial_chunks
+    try:
+        role_docs = fetch_documents(role_filter=active_role)
+    except Exception:
+        return initial_chunks
+
+    existing_doc_keys = {
+        (
+            str(c.get("doc_title") or "").strip().lower(),
+            str(c.get("doc_version") or "").strip().lower(),
+        )
+        for c in initial_chunks
+    }
+    expanded = list(initial_chunks)
+    seen_title_ver: set[tuple[str, str]] = set(existing_doc_keys)
+
+    for doc in role_docs:
+        doc_id = str(doc.get("id") or "")
+        title = str(doc.get("title") or "").strip()
+        version = str(doc.get("version") or "").strip()
+        if not doc_id or not title:
+            continue
+        tv_key = (title.lower(), version.lower())
+        if tv_key in seen_title_ver:
+            continue
+
+        # Check if this document belongs to any requested product domain
+        probe_chunk = {
+            "doc_title": title,
+            "product_line": doc.get("product_line") or "",
+            "content": f"{title} {doc.get('product_line') or ''}",
+        }
+        if not any(ai_client._chunk_matches_domain(probe_chunk, d) for d in domains):
+            continue
+
+        try:
+            doc_chunks = fetch_document_chunks(doc_id)
+        except Exception:
+            continue
+
+        permitted_chunks = [
+            ch for ch in doc_chunks
+            if active_role == "Admin" or active_role in (ch.get("allowed_roles") or [])
+        ]
+        if not permitted_chunks:
+            continue
+
+        seen_title_ver.add(tv_key)
+        # Prefer Slide/Page 1 overview chunk (or lowest page) so the model sees status, version, and summary
+        best_ch = permitted_chunks[0]
+        expanded.append(
+            {
+                "chunk_id": best_ch.get("id"),
+                "document_id": doc_id,
+                "storage_path": doc.get("storage_path"),
+                "file_ext": doc.get("file_ext"),
+                "doc_title": title,
+                "doc_version": version,
+                "doc_status": doc.get("status", "Approved"),
+                "owner_name": doc.get("owner_name", ""),
+                "product_line": doc.get("product_line", ""),
+                "page_or_slide": best_ch.get("page_or_slide", 1),
+                "section_tag": best_ch.get("section_tag", "GENERAL"),
+                "content": best_ch.get("content", ""),
+                "similarity": 0.62,
+                "rrf_score": 0.0155,
+                "_expanded_doc": True,
+            }
+        )
+    return expanded
+
+
+def _kb_status_meta(cits: list[dict[str, Any]]) -> tuple[str, str]:
+    """Return (pill_css_class, accurate_approval_label) matching the exact statuses in `cits`."""
+    statuses = {str(c.get("doc_status") or "Approved") for c in cits}
+    if cits and statuses == {"Approved"}:
+        return "tc-pill-green", "Owner Approved · Internal CIBIL KB"
+    if "Outdated" in statuses and "Under Review" in statuses:
+        return "tc-pill-amber", "Includes Outdated & Under Review Docs · Internal CIBIL KB"
+    if "Outdated" in statuses:
+        return "tc-pill-amber", "Includes Outdated / Superseded Docs · Internal CIBIL KB"
+    return "tc-pill-amber", "Includes Docs Under Review · Internal CIBIL KB"
 
 
 def _get_role_chat_state(
@@ -516,6 +609,17 @@ def _open_doc_preview_dialog(cit: dict[str, Any], active_role: str, user_email: 
     st.write(enriched.get("content") or "")
 
 
+_EXT_MIME_MAP = {
+    "pdf": "application/pdf",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "txt": "text/plain",
+    "md": "text/markdown",
+    "csv": "text/csv",
+}
+
+
 def _render_doc_action_buttons(
     cit: dict[str, Any],
     *,
@@ -524,7 +628,7 @@ def _render_doc_action_buttons(
     active_role: str,
     user_email: str,
 ) -> None:
-    """Render paired `View Doc` modal trigger and `Download Role-Safe Copy` button."""
+    """Render paired `View Doc` modal trigger and deferred `Download Role-Safe Copy` button."""
     storage_path = str(cit.get("storage_path") or "")
     file_ext = str(cit.get("file_ext") or "").lower().lstrip(".")
     doc_title = str(cit.get("doc_title") or "Document")
@@ -549,33 +653,27 @@ def _render_doc_action_buttons(
             _open_doc_preview_dialog(cit, active_role, user_email)
     with c_dl:
         if storage_path and file_ext:
-            try:
-                safe_bytes, hidden_items, mime = _cached_role_safe_bytes(
-                    storage_path, file_ext, active_role
-                )
-                dl_name = safe_download_filename(doc_title, active_role, file_ext)
-                if st.download_button(
-                    "Download Role-Safe Copy",
-                    data=safe_bytes,
-                    file_name=dl_name,
-                    mime=mime,
-                    icon=":material/download:",
-                    key=dl_key,
-                    width="stretch",
-                ):
-                    insert_audit_log(
-                        user_email=user_email,
-                        user_role=active_role,
-                        action_type="DOC_DOWNLOADED",
-                        masked_input=doc_title[:160],
-                        details=f"Downloaded {dl_name} · stripped: {hidden_items}",
-                    )
-            except Exception:
-                st.button(
-                    "Download Role-Safe Copy",
-                    key=f"{dl_key}_na",
-                    disabled=True,
-                    width="stretch",
+            dl_name = safe_download_filename(doc_title, active_role, file_ext)
+            mime = _EXT_MIME_MAP.get(file_ext, "application/octet-stream")
+            if st.download_button(
+                "Download Role-Safe Copy",
+                data=lambda sp=storage_path, ext=file_ext, r=active_role: _cached_role_safe_bytes(sp, ext, r)[0],
+                file_name=dl_name,
+                mime=mime,
+                icon=":material/download:",
+                key=dl_key,
+                width="stretch",
+            ):
+                try:
+                    _, hidden_items, _ = _cached_role_safe_bytes(storage_path, file_ext, active_role)
+                except Exception:
+                    hidden_items = []
+                insert_audit_log(
+                    user_email=user_email,
+                    user_role=active_role,
+                    action_type="DOC_DOWNLOADED",
+                    masked_input=doc_title[:160],
+                    details=f"Downloaded {dl_name} · stripped: {hidden_items}",
                 )
         else:
             st.button(
@@ -691,7 +789,6 @@ def _render_saved_message(
         )
         return
 
-    all_approved = bool(cits) and all(c.get("doc_status") == "Approved" for c in cits)
     if conf == "Guide":
         badge_cls = "tc-pill-green"
         approval_label = "Synapse AI Guide"
@@ -700,13 +797,8 @@ def _render_saved_message(
         badge_cls = "tc-pill-amber"
         approval_label = "General Financial Intelligence · Verify Against Internal CIBIL Policy"
         footer_parts = ["General Financial Intelligence", provider_used]
-    elif all_approved:
-        badge_cls = "tc-pill-green"
-        approval_label = "Owner Approved · Internal CIBIL KB"
-        footer_parts = [approval_label, f"Confidence: {conf}", provider_used]
     else:
-        badge_cls = "tc-pill-amber"
-        approval_label = "Includes Docs Under Review · Internal CIBIL KB"
+        badge_cls, approval_label = _kb_status_meta(cits)
         footer_parts = [approval_label, f"Confidence: {conf}", provider_used]
 
     if lat_s > 0:
@@ -891,6 +983,8 @@ def _stream_and_persist_turn(
                 guard_banner_slot.empty()
 
         if not guard.allowed:
+            if src_rail_slot is not None:
+                src_rail_slot.empty()
             _persist_turn(
                 db_ready=db_ready,
                 user_email=user_email,
@@ -944,6 +1038,8 @@ def _stream_and_persist_turn(
             roleshield_reason = f"The matching section is restricted and not authorized for the {active_role} role."
 
         if roleshield_reason:
+            if src_rail_slot is not None:
+                src_rail_slot.empty()
             total_ms = int((time.perf_counter() - t_start) * 1000)
             insert_audit_log(
                 user_email=user_email,
@@ -980,8 +1076,14 @@ def _stream_and_persist_turn(
             )
             return
 
+        is_cmp_query = ai_client.is_version_comparison_query(
+            guard.masked_text
+        ) or ai_client.is_version_comparison_query(search_query)
         chunks = match_documents_hybrid_rls(
-            search_query, q_vec, match_count=6, active_role=active_role
+            search_query,
+            q_vec,
+            match_count=18 if is_cmp_query else 10,
+            active_role=active_role,
         )
         if slide_ref is not None:
             slide_chunks = _fetch_specific_slide_chunks(slide_ref, search_query)
@@ -990,18 +1092,29 @@ def _stream_and_persist_turn(
                 if str(sc.get("chunk_id")) not in existing_ids:
                     chunks.insert(0, sc)
 
+        if is_cmp_query:
+            chunks = _expand_version_comparison_chunks(search_query, chunks, active_role)
+
         route_tier, relevant_chunks = ai_client.route_query_tier(
             search_query, chunks, history=history, raw_query=guard.masked_text
         )
 
         if route_tier == 3:
+            if src_rail_slot is not None:
+                src_rail_slot.empty()
             total_ms = int((time.perf_counter() - t_start) * 1000)
+            has_unverified_term = bool(ai_client._unrecognized_subject_tokens(guard.masked_text))
+            refusal_msg = (
+                ai_client.UNRECOGNIZED_TERM_MESSAGE
+                if has_unverified_term
+                else ai_client.OFF_TOPIC_REFUSAL_MESSAGE
+            )
             insert_audit_log(
                 user_email=user_email,
                 user_role=active_role,
                 action_type="KB_GATE_BLOCK",
                 masked_input=guard.masked_text[:300],
-                details="Tier 3 Off-Topic Refusal · 0 answer tokens",
+                details="Tier 3 Out of Scope / Unverified Term · 0 answer tokens",
                 latency_ms=total_ms,
             )
             _persist_turn(
@@ -1010,7 +1123,7 @@ def _stream_and_persist_turn(
                 active_role=active_role,
                 session_id=session_id,
                 masked_user_text=guard.masked_text,
-                assistant_text=ai_client.OFF_TOPIC_REFUSAL_MESSAGE,
+                assistant_text=refusal_msg,
                 citations=[],
                 confidence="Out of Scope",
                 tokens_used=rewrite_tokens,
@@ -1024,7 +1137,7 @@ def _stream_and_persist_turn(
                         <span class="tc-pill tc-pill-navy">Out of Scope</span>
                         <span class="tc-pill tc-pill-teal">KB Gate · 0 Answer Tokens</span>
                     </div>
-                    <div style="font-size:0.93rem; line-height:1.6;">{html.escape(ai_client.OFF_TOPIC_REFUSAL_MESSAGE)}</div>
+                    <div style="font-size:0.93rem; line-height:1.6;">{html.escape(refusal_msg)}</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -1038,9 +1151,13 @@ def _stream_and_persist_turn(
         # Step 3: Transition smoothly from pulsing dots to live streaming in the exact same container
         stream_meta: dict[str, Any] = {}
         is_tier2 = route_tier == 2
-        stream_pill = tier2_pill_html if is_tier2 else tier1_pill_html
-        stream_model_tier = "primary" if is_tier2 else "fast"
-        stream_out_cap = 700 if is_tier2 else 300
+        if is_tier2:
+            stream_pill = tier2_pill_html
+        else:
+            p_cls, p_lbl = _kb_status_meta(relevant_chunks)
+            stream_pill = f'<span class="tc-pill {p_cls}" style="margin:0;">{html.escape(p_lbl)}</span>'
+        stream_model_tier = "primary"
+        stream_out_cap = 900 if is_cmp_query else (700 if is_tier2 else 650)
 
         live_header_slot.markdown(_header_markup(stream_pill), unsafe_allow_html=True)
         if is_tier2:
@@ -1169,8 +1286,12 @@ def _stream_and_persist_turn(
         if is_tier2:
             footer_label = f"General Financial Intelligence · {provider_used} · {lat_s:.1f}s"
         else:
-            all_ok = bool(cits) and all(c.get("doc_status") == "Approved" for c in cits)
-            lbl = "Owner Approved · Internal CIBIL KB" if all_ok else "Includes Docs Under Review · Internal CIBIL KB"
+            p_cls, lbl = _kb_status_meta(cits)
+            if not finalized.get("refused"):
+                live_header_slot.markdown(
+                    _header_markup(f'<span class="tc-pill {p_cls}" style="margin:0;">{html.escape(lbl)}</span>'),
+                    unsafe_allow_html=True,
+                )
             footer_label = f"{lbl} · Confidence: {finalized['confidence']} · {provider_used} · {lat_s:.1f}s"
 
         with live_footer_slot.container():
@@ -1467,24 +1588,26 @@ def _render_search_fragment(active_role: str, user_email: str, guard_mode: str) 
                 width="stretch",
             )
         with tb3:
-            show_sources = st.toggle(
-                f"Sources ({len(latest_citations)})",
-                value=True,
-                key=f"show_sources_{active_role}",
-            )
+            if latest_citations:
+                show_sources = st.toggle(
+                    f"Inspector ({len(latest_citations)})",
+                    value=False,
+                    key=f"show_sources_{active_role}",
+                )
+            else:
+                show_sources = False
 
-        # Active Chat Canvas: 65% Editorial Chat / 35% Sticky Sources Inspector in the same fragment
-        if show_sources:
+        # Active Chat Canvas: cited sources render inline inside each chat message by default
+        if show_sources and latest_citations:
             chat_col, src_col = st.columns([0.65, 0.35], gap="large")
             src_rail_slot = src_col.empty()
-            if latest_citations:
-                with src_rail_slot.container():
-                    _render_sources_rail(
-                        latest_citations,
-                        key_prefix=f"turn_{last_asst_idx}",
-                        active_role=active_role,
-                        user_email=user_email,
-                    )
+            with src_rail_slot.container():
+                _render_sources_rail(
+                    latest_citations,
+                    key_prefix=f"turn_{last_asst_idx}",
+                    active_role=active_role,
+                    user_email=user_email,
+                )
         else:
             _, chat_col, _ = st.columns([0.08, 0.84, 0.08])
 
@@ -1523,11 +1646,15 @@ def _render_search_fragment(active_role: str, user_email: str, guard_mode: str) 
         unsafe_allow_html=True,
     )
     if user_prompt and user_prompt.strip():
-        if had_welcome_view and st.session_state.get(f"show_sources_{active_role}", True):
+        if had_welcome_view:
             if welcome_slot is not None:
                 welcome_slot.empty()
-            w_chat_col, w_src_col = live_turn_slot.columns([0.65, 0.35], gap="large")
-            w_src_slot = w_src_col.empty()
+            if st.session_state.get(f"show_sources_{active_role}", False):
+                w_chat_col, w_src_col = live_turn_slot.columns([0.65, 0.35], gap="large")
+                w_src_slot = w_src_col.empty()
+            else:
+                _, w_chat_col, _ = live_turn_slot.columns([0.08, 0.84, 0.08])
+                w_src_slot = None
             with w_chat_col:
                 _stream_and_persist_turn(
                     raw_query=user_prompt.strip(),

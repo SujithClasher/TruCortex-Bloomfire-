@@ -54,6 +54,10 @@ OFF_TOPIC_REFUSAL_MESSAGE = (
     "I'm scoped to your uploaded Knowledge Base documents as well as financial, credit bureau, "
     "banking, RBI guidelines, and analytics questions."
 )
+UNRECOGNIZED_TERM_MESSAGE = (
+    "No uploaded Knowledge Base document or recognized TransUnion CIBIL, RBI, or banking standard "
+    "matches this query. Please verify the exact product or term name with the document owner."
+)
 KB_GATE_REFUSAL_MESSAGE = OFF_TOPIC_REFUSAL_MESSAGE
 GREETING_RESPONSE = (
     "Welcome to **TruCortex + Bloomfire**. Upload your documents in **Governance & Audit** or ask a question right here:\n"
@@ -112,8 +116,80 @@ _STOPWORDS = {
     "today", "todays", "show", "tell", "give", "please", "can", "could", "does",
     "do", "did", "be", "been", "being", "as", "into", "this", "that", "these",
     "won", "write", "make", "explain", "define", "meaning", "overview", "difference",
-    "between", "compare", "versus", "vs",
+    "between", "compare", "versus", "vs", "if", "all", "some", "share", "list",
 }
+
+_VERSION_COMPARE_RE = re.compile(
+    r"\b(?:old|older|new|newer|latest|previous|outdated|superseded|version|versions|"
+    r"compare|comparison|diff|difference|differences|changes|evolution|history|"
+    r"all\s+docs?|all\s+decks?|v[2-9](?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+
+# Product-domain regexes (word-boundary safe so acronyms like 'cir' never match unrelated words)
+_PRODUCT_DOMAIN_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
+    "MFI": (
+        re.compile(r"\bmfi\b", re.I),
+        re.compile(r"\bmicrofinance\b", re.I),
+        re.compile(r"\bgrameen\b", re.I),
+        re.compile(r"\bshg\b", re.I),
+        re.compile(r"\bjlg\b", re.I),
+        re.compile(r"\bpar\s*(?:30|60|90)\b", re.I),
+        re.compile(r"\bfinancial\s+inclusion\b", re.I),
+    ),
+    "CONSUMER_CIR": (
+        re.compile(r"\bconsumer\s+cir\b", re.I),
+        re.compile(r"\bcir\b", re.I),
+        re.compile(r"\benhanced\s+consumer\b", re.I),
+        re.compile(r"\bcibil\s+score\b", re.I),
+        re.compile(r"\bcreditvision\b", re.I),
+        re.compile(r"\bdispute\s+(?:sop|resolution)\b", re.I),
+        re.compile(r"\b(?:peak|weekly)\s+dpd\b", re.I),
+        re.compile(r"\b(?:address_line|enquiry_purpose_cd|trended_dpd)\w*\b", re.I),
+    ),
+    "COMMERCIAL": (
+        re.compile(r"\bcv\s*cmr\b", re.I),
+        re.compile(r"\bcommercial\s+(?:rank|report|ntc|lending|cir)\b", re.I),
+        re.compile(r"\bcmr(?:[-\s]?(?:10|[1-9]))?\b", re.I),
+        re.compile(r"\bmsmes?\b", re.I),
+    ),
+    "ANALYTICS_IDV": (
+        re.compile(r"\btruiq\b", re.I),
+        re.compile(r"\bidv\b", re.I),
+        re.compile(r"\bidentity\s+verification\b", re.I),
+        re.compile(r"\bfi\s+waiver\b", re.I),
+        re.compile(r"\bfield\s+investigation\b", re.I),
+        re.compile(r"\bportfolio\s+review\b", re.I),
+    ),
+}
+
+# Common non-entity English/business words allowed without extra reality-gate calls
+_SAFE_CONTEXT_WORDS = _STOPWORDS | {
+    "much", "many", "more", "most", "less", "high", "low", "good", "bad", "best",
+    "rate", "rates", "ratio", "ratios", "score", "scores", "limit", "limits",
+    "tenure", "cap", "caps", "norms", "guideline", "guidelines", "rule", "rules",
+    "policy", "policies", "calculation", "calculate", "calculated", "formula",
+    "example", "examples", "impact", "risk", "risks", "asset", "assets",
+    "liability", "liabilities", "capital", "margin", "spread", "yield",
+    "customer", "customers", "retail", "corporate", "sector", "inclusion",
+    "report", "reports", "rank", "ranks", "model", "models", "feature", "features",
+    "benefit", "benefits", "purpose", "usage", "eligibility", "criteria",
+    "threshold", "thresholds", "band", "bands", "tier", "tiers", "grade", "grades",
+    "cycle", "window", "history", "account", "accounts", "card", "cards",
+    "check", "checks", "process", "flow", "status", "active", "closed",
+    "settled", "overdue", "current", "old", "older", "new", "newer", "latest",
+    "recent", "previous", "outdated", "version", "versions", "document",
+    "documents", "doc", "docs", "deck", "decks", "spec", "specs", "table",
+    "tables", "column", "columns", "schema", "query", "join", "joins",
+    "india", "indian", "mean", "means", "work", "works", "used", "using",
+    "need", "needed", "minimum", "maximum", "range", "ranges", "types", "type",
+    "days", "months", "years", "monthly", "annual", "yearly", "daily",
+    "individual", "business", "enterprise", "small", "medium", "micro",
+    "group", "groups", "joint", "self", "help", "validation", "dispute",
+    "timeline", "sla", "slide", "slides", "page", "pages", "summary",
+}
+
+_DOMAIN_VERIFY_CACHE: dict[str, bool] = {}
 
 _LOCAL_QA_CACHE: dict[tuple[str, str, str, tuple[str, ...]], tuple[float, dict[str, Any]]] = {}
 _LOCAL_CACHE_TTL_SEC = 600
@@ -269,6 +345,11 @@ def normalize_markdown(md_text: str) -> str:
         seg = re.sub(r"\*{2}([^*\n]+?)\*{3,}", r"**\1**", seg)
         seg = re.sub(r"(?<!\*)\*\*[ \t]+([^\*\n]+?)[ \t]*\*\*(?!\*)", r"**\1**", seg)
         seg = re.sub(r"(?<!\*)\*\*([^\*\n]+?)[ \t]+\*\*(?!\*)", r"**\1**", seg)
+        # Prevent closing bold spans from gluing to adjacent words (e.g., **Outdated**and**Superseded**)
+        seg = re.sub(r"(\*\*[^*\n]+?\*\*)(?=[A-Za-z])", r"\1 ", seg)
+        seg = re.sub(r"([A-Za-z])(\*\*[A-Za-z])", r"\1 \2", seg)
+        # Escape literal currency $ before digits so Streamlit KaTeX never swallows text between two $
+        seg = re.sub(r"(?<!\\)\$(\d)", r"\\$\1", seg)
 
         # Un-collapse single-line pipe tables (e.g. "| A | B | | --- | --- | | 1 | 2 |")
         expanded_lines: list[str] = []
@@ -500,8 +581,228 @@ def rewrite_followup_query(
         return _deterministic_followup_stitch(query, trimmed), 0
 
 
-def _classify_business_domain(query: str) -> bool:
-    """Lightweight fallback domain check for queries outside the fast regex."""
+def detect_query_domains(query: str) -> set[str]:
+    """Return the set of CIBIL product domains matched by the query."""
+    text = (query or "").strip()
+    if not text:
+        return set()
+    matched = {
+        domain
+        for domain, patterns in _PRODUCT_DOMAIN_PATTERNS.items()
+        if any(p.search(text) for p in patterns)
+    }
+    # If 'commercial cir' matched both COMMERCIAL and CONSUMER_CIR via '\bcir\b', keep COMMERCIAL
+    if "COMMERCIAL" in matched and "CONSUMER_CIR" in matched and re.search(r"\bcommercial\s+cir\b", text, re.I):
+        if not re.search(r"\bconsumer\s+cir\b", text, re.I):
+            matched.discard("CONSUMER_CIR")
+    return matched
+
+
+def detect_query_domain(query: str) -> str | None:
+    """Return the single primary CIBIL product domain for the query, or None if general/multi-domain."""
+    matched = detect_query_domains(query)
+    return next(iter(matched)) if len(matched) == 1 else None
+
+
+def is_version_comparison_query(query: str) -> bool:
+    """Return True when the user asks to compare, list, or inspect old/new/all document versions."""
+    return bool(_VERSION_COMPARE_RE.search(query or ""))
+
+
+def _doc_declared_domains(ch: dict[str, Any]) -> set[str]:
+    """Identify dedicated product domain(s) declared in a chunk's title, product_line, or [Doc:...] header."""
+    body = ch.get("content") or ""
+    header_line = body.split("\n", 1)[0] if body.startswith("[Doc:") else ""
+    meta_text = f"{ch.get('doc_title') or ''} {ch.get('product_line') or ''} {header_line}"
+    declared = {
+        domain
+        for domain, patterns in _PRODUCT_DOMAIN_PATTERNS.items()
+        if any(p.search(meta_text) for p in patterns)
+    }
+    return declared
+
+
+def _chunk_matches_domain(ch: dict[str, Any], domain: str) -> bool:
+    """Return True only when the chunk belongs to `domain`, preventing dedicated cross-product leakage."""
+    patterns = _PRODUCT_DOMAIN_PATTERNS.get(domain, ())
+    if not patterns:
+        return True
+    declared = _doc_declared_domains(ch)
+    if declared:
+        # Dedicated product docs only match their own declared domain(s)
+        return domain in declared
+    # Multi-product compendiums / enterprise catalogs match only if this specific chunk body covers the domain
+    body = ch.get("content") or ""
+    body_only = body.split("\n", 1)[1] if body.startswith("[Doc:") and "\n" in body else body
+    return any(p.search(body_only) for p in patterns)
+
+
+def filter_domain_chunks(
+    domain_or_domains: str | set[str] | None,
+    chunks: list[dict[str, Any]],
+    *,
+    min_similarity: float = 0.52,
+    domain_min_similarity: float = 0.40,
+) -> list[dict[str, Any]]:
+    """Drop cross-product leakage and apply stricter relevance floors."""
+    if not chunks:
+        return []
+
+    if isinstance(domain_or_domains, str):
+        domains = {domain_or_domains}
+    elif isinstance(domain_or_domains, set):
+        domains = domain_or_domains
+    else:
+        domains = set()
+
+    filtered: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, int]] = set()
+
+    for ch in chunks:
+        sim = float(ch.get("similarity", 0.0))
+        rrf = float(ch.get("rrf_score", 0.0))
+        has_fts = rrf > 0.0167
+        is_expanded = bool(ch.get("_expanded_doc"))
+
+        if domains:
+            if not any(_chunk_matches_domain(ch, d) for d in domains):
+                continue
+            if not (is_expanded or has_fts or sim >= domain_min_similarity):
+                continue
+        else:
+            if not (is_expanded or has_fts or sim >= min_similarity):
+                continue
+
+        dedup_key = (
+            str(ch.get("doc_title") or "").strip().lower(),
+            str(ch.get("doc_version") or "").strip().lower(),
+            int(ch.get("page_or_slide") or 0),
+        )
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        filtered.append(ch)
+
+    return filtered
+
+
+def select_diverse_chunks(
+    chunks: list[dict[str, Any]],
+    *,
+    is_comparison: bool = False,
+    max_chunks: int | None = None,
+) -> list[dict[str, Any]]:
+    """Select balanced chunks across documents (guaranteeing old & new doc representation on comparisons)."""
+    if not chunks:
+        return []
+
+    cap = max_chunks if max_chunks is not None else (9 if is_comparison else 4)
+    status_priority = {"Approved": 0, "Under Review": 1, "Outdated": 2}
+
+    # Deduplicate identical (title, version, page) first
+    unique_chunks: list[dict[str, Any]] = []
+    seen_pages: set[tuple[str, str, int]] = set()
+    for ch in chunks:
+        k = (
+            str(ch.get("doc_title") or "").strip().lower(),
+            str(ch.get("doc_version") or "").strip().lower(),
+            int(ch.get("page_or_slide") or 0),
+        )
+        if k not in seen_pages:
+            seen_pages.add(k)
+            unique_chunks.append(ch)
+
+    if not is_comparison:
+        ranked = sorted(
+            unique_chunks,
+            key=lambda c: (
+                status_priority.get(str(c.get("doc_status", "Approved")), 1),
+                -float(c.get("rrf_score", 0.0)),
+                -float(c.get("similarity", 0.0)),
+            ),
+        )
+        # Allow at most 2 chunks per document so other relevant docs aren't crowded out
+        picked: list[dict[str, Any]] = []
+        per_doc: dict[str, int] = {}
+        for ch in ranked:
+            doc_key = str(ch.get("document_id") or ch.get("doc_title") or "")
+            if per_doc.get(doc_key, 0) < 2:
+                picked.append(ch)
+                per_doc[doc_key] = per_doc.get(doc_key, 0) + 1
+                if len(picked) >= cap:
+                    break
+        return picked
+
+    # Comparison / "old and new docs" mode: pick the single best chunk per distinct document first
+    best_per_doc: dict[tuple[str, str], dict[str, Any]] = {}
+    leftovers: list[dict[str, Any]] = []
+    for ch in unique_chunks:
+        doc_key = (
+            str(ch.get("doc_title") or "").strip().lower(),
+            str(ch.get("doc_version") or "").strip().lower(),
+        )
+        existing = best_per_doc.get(doc_key)
+        score = (
+            1 if int(ch.get("page_or_slide") or 0) == 1 else 0,
+            float(ch.get("rrf_score", 0.0)),
+            float(ch.get("similarity", 0.0)),
+        )
+        if existing is None:
+            best_per_doc[doc_key] = ch
+        else:
+            ex_score = (
+                1 if int(existing.get("page_or_slide") or 0) == 1 else 0,
+                float(existing.get("rrf_score", 0.0)),
+                float(existing.get("similarity", 0.0)),
+            )
+            if score > ex_score:
+                leftovers.append(existing)
+                best_per_doc[doc_key] = ch
+            else:
+                leftovers.append(ch)
+
+    def _ver_num(v: str) -> float:
+        m = re.search(r"(\d+(?:\.\d+)?)", v or "")
+        return float(m.group(1)) if m else 0.0
+
+    # Order distinct docs cleanly: dedicated product docs before compendiums, then Approved -> Under Review -> Outdated
+    distinct_docs = sorted(
+        best_per_doc.values(),
+        key=lambda c: (
+            0 if _doc_declared_domains(c) else 1,
+            status_priority.get(str(c.get("doc_status", "Approved")), 1),
+            -_ver_num(str(c.get("doc_version") or "")),
+            str(c.get("doc_title") or ""),
+        ),
+    )
+    if len(distinct_docs) >= 2 or len(distinct_docs) >= cap:
+        return distinct_docs[:cap]
+
+    # Top up only when a single doc matched so detail slides still appear
+    leftovers_sorted = sorted(
+        leftovers,
+        key=lambda c: (-float(c.get("rrf_score", 0.0)), -float(c.get("similarity", 0.0))),
+    )
+    return (distinct_docs + leftovers_sorted)[:cap]
+
+
+def _unrecognized_subject_tokens(query: str) -> list[str]:
+    """Return alphabetic tokens (>=3 chars) not recognized as stopwords, safe words, or known finance terms."""
+    out: list[str] = []
+    for t in re.findall(r"[a-z]+", (query or "").lower()):
+        if len(t) < 3 or t in _SAFE_CONTEXT_WORDS:
+            continue
+        if _FINANCE_DOMAIN_RE.fullmatch(t):
+            continue
+        out.append(t)
+    return out
+
+
+def _verify_genuine_financial_query(query: str) -> bool:
+    """Ask Groq fast tier whether a query with unfamiliar terms is a genuine financial/credit concept."""
+    norm = re.sub(r"\s+", " ", (query or "").strip().lower())
+    if norm in _DOMAIN_VERIFY_CACHE:
+        return _DOMAIN_VERIFY_CACHE[norm]
     if not is_configured():
         return False
     try:
@@ -511,64 +812,109 @@ def _classify_business_domain(query: str) -> bool:
                 {
                     "role": "system",
                     "content": (
-                        "Reply ONLY YES or NO. Is this question related to finance, credit bureaus, "
-                        "banking, RBI, lending, risk, data/SQL, analytics, or enterprise business?"
+                        "You are a strict financial and credit-bureau gatekeeper for TransUnion CIBIL. "
+                        "Reply ONLY VALID or INVALID.\n"
+                        "- Reply VALID ONLY if the question is about a real-world banking, finance, RBI, "
+                        "credit bureau (CIBIL/Experian/Equifax/CRIF), lending, risk, data/SQL, or enterprise analytics concept.\n"
+                        "- Reply INVALID if it asks about a fictional, anime, gaming, pop-culture, nonsensical, "
+                        "or made-up/non-existent product or entity (e.g., 'Bankai CIR', 'Naruto score', 'Hogwarts loan'), "
+                        "or non-business trivia."
                     ),
                 },
                 {"role": "user", "content": query[:240]},
             ],
             temperature=0.0,
-            max_tokens=8,
+            max_tokens=64,
             json_mode=False,
         )
-        return ans.strip().upper().startswith("YES")
+        verdict = ans.strip().upper().startswith("VALID")
+        _DOMAIN_VERIFY_CACHE[norm] = verdict
+        return verdict
     except Exception:
-        return True
+        return False
+
+
+def _classify_business_domain(query: str) -> bool:
+    """Lightweight fallback domain check for queries outside the fast regex."""
+    return _verify_genuine_financial_query(query)
 
 
 def is_financial_domain_query(query: str) -> bool:
-    """Return True when a query is finance/credit/banking/RBI/risk/analytics/business-related."""
+    """Return True when a query is a genuine finance/credit/banking/RBI/risk/analytics question."""
     text = (query or "").strip()
     if not text:
         return False
-    if _FINANCE_DOMAIN_RE.search(text):
-        return True
     if _OBVIOUS_TRIVIA_RE.search(text):
         return False
-    return _classify_business_domain(text)
+    if _FINANCE_DOMAIN_RE.search(text):
+        # If an unfamiliar proper/subject word appears alongside a finance term (e.g., 'Bankai CIR'),
+        # verify it is a genuine real-world banking/bureau concept before allowing Tier 2 generation.
+        if _unrecognized_subject_tokens(text):
+            return _verify_genuine_financial_query(text)
+        return True
+    return _verify_genuine_financial_query(text)
 
 
 def filter_relevant_chunks(
     query: str,
     chunks: list[dict[str, Any]],
-    min_similarity: float = 0.38,
+    min_similarity: float = 0.40,
     semantic_pass_similarity: float = 0.65,
-    max_chunks: int = 3,
+    max_chunks: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Tier 1 Knowledge-Base gate: passes chunks with FTS hit, strong keyword overlap, or high cosine."""
+    """Tier 1 Knowledge-Base gate: domain-scoped, anti-hallucination, version-aware chunk filtering."""
     if not chunks:
         return []
+    is_cmp = is_version_comparison_query(query)
+    cap = max_chunks if max_chunks is not None else (9 if is_cmp else 4)
+
+    domains = detect_query_domains(query)
+    scoped_chunks = filter_domain_chunks(
+        domains if domains else None,
+        chunks,
+        min_similarity=0.52 if not domains else min_similarity,
+        domain_min_similarity=min_similarity,
+    )
+    if not scoped_chunks:
+        return []
+
     q_tokens = [
         t for t in re.findall(r"[a-z0-9]+", (query or "").lower())
         if len(t) >= 2 and t not in _STOPWORDS
     ]
+    subject_tokens = _unrecognized_subject_tokens(query)
     relevant: list[dict[str, Any]] = []
-    for ch in chunks:
+    for ch in scoped_chunks:
         sim = float(ch.get("similarity", 0.0))
         rrf = float(ch.get("rrf_score", 0.0))
         has_fts = rrf > 0.0167
+        is_expanded = bool(ch.get("_expanded_doc"))
+        content_lower = (ch.get("content") or "").lower()
+        title_lower = (ch.get("doc_title") or "").lower()
+        combined_lower = f"{title_lower} {content_lower}"
+
+        # Guard against generic acronym matches when a distinctive unknown subject token is missing
+        # (e.g. "what is Bankai CIR" must NOT pull Consumer CIR chunks when "bankai" is absent).
+        if subject_tokens and not any(st_tok in combined_lower for st_tok in subject_tokens):
+            continue
+
+        if is_expanded:
+            relevant.append(ch)
+            continue
+
         if not has_fts and sim < min_similarity:
             continue
-        content_lower = (ch.get("content") or "").lower()
-        kw_hits = sum(1 for t in q_tokens if t in content_lower) if q_tokens else 0
+
+        kw_hits = sum(1 for t in q_tokens if t in combined_lower) if q_tokens else 0
         kw_ratio = (kw_hits / len(q_tokens)) if q_tokens else 0.0
         strong_kw = (
             (len(q_tokens) == 1 and kw_hits == 1)
-            or (kw_hits >= 2 and kw_ratio >= 0.55)
+            or (kw_hits >= 2 and kw_ratio >= 0.50)
         )
-        if has_fts or strong_kw or sim >= semantic_pass_similarity:
+        if has_fts or strong_kw or sim >= semantic_pass_similarity or (domains and sim >= 0.45):
             relevant.append(ch)
-    return relevant[:max_chunks]
+
+    return select_diverse_chunks(relevant, is_comparison=is_cmp, max_chunks=cap)
 
 
 def _last_turn_was_financial(history: list[dict[str, Any]] | None) -> bool:
@@ -588,31 +934,30 @@ def route_query_tier(
     """Route a non-restricted query cleanly across Tier 1 (Internal KB), Tier 2 (Financial), or Tier 3 (Off-topic).
 
     Routing logic:
-    - Tier 1 (Internal CIBIL KB): Strong KB chunk match exists AND query has sufficient
-      specificity (not a bare definitional question like "what is MFI").
-    - Tier 2 (General Financial Intelligence): Financial-domain query with no strong KB match,
-      OR a definitional/overview question about a financial topic.
-    - Tier 3 (Off-Topic Refusal): Non-business trivia only.
+    - Tier 1 (Internal CIBIL KB): Strong domain-scoped KB chunks exist AND query is specific
+      (or asks for old/new doc versions / comparisons).
+    - Tier 2 (General Financial Intelligence): Verified real-world financial-domain query with no
+      strong KB match, OR a bare definitional question ("what is MFI").
+    - Tier 3 (Off-Topic / Unrecognized Refusal): Non-business trivia or fictional/unverified terms.
     """
     effective_q = (raw_query or query or "").strip()
+    is_cmp = is_version_comparison_query(effective_q) or is_version_comparison_query(query)
     relevant = filter_relevant_chunks(query, chunks)
 
     if relevant:
-        # Promote a strong-KB hit straight to Tier 1 only when the query is specific enough.
-        # Definitional / overview queries ("what is MFI", "what if JLG", "explain SHG") should
-        # be answered with full financial intelligence (Tier 2) even when a KB chunk matched,
-        # because the LLM will refuse if it cannot find the exact phrasing in the chunk text.
         q_tokens = [
             t for t in re.findall(r"[a-z0-9]+", (query or "").lower())
             if len(t) >= 2 and t not in _STOPWORDS
         ]
-        is_definitional = bool(_DEFINITIONAL_RE.match(effective_q)) and len(q_tokens) <= 3
+        is_definitional = (
+            not is_cmp
+            and bool(_DEFINITIONAL_RE.match(effective_q))
+            and len(q_tokens) <= 3
+        )
         top_sim = max(float(c.get("similarity", 0.0)) for c in relevant)
 
         if not is_definitional or top_sim >= 0.68:
-            # Specific enough OR very high similarity → trust the KB chunks
             return 1, relevant
-        # Definitional question with only moderate KB match → Tier 2 gives a better answer
 
     q_fin = is_financial_domain_query(query) or (raw_query and is_financial_domain_query(raw_query))
     if q_fin:
@@ -685,31 +1030,51 @@ def _compute_grounding_confidence(
     return "Low"
 
 
+def _order_and_cap_chunks(query: str, chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order and diversify chunks across documents (up to 9 for version comparisons, 4 otherwise)."""
+    is_cmp = is_version_comparison_query(query)
+    return select_diverse_chunks(chunks, is_comparison=is_cmp, max_chunks=(9 if is_cmp else 4))
+
+
 def _build_qa_messages(
     query: str,
     ordered_chunks: list[dict[str, Any]],
     user_role: str,
     chat_history: list[dict[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Build tight-budget Q&A messages (top 3 chunks, <=1100 chars each)."""
-    capped_chunks = ordered_chunks[:3]
+    """Build executive Claude-style Q&A messages grounded strictly in retrieved sources."""
+    is_cmp = is_version_comparison_query(query)
+    cap = 9 if is_cmp else 4
+    snippet_limit = 900 if is_cmp else 1200
+    capped_chunks = ordered_chunks[:cap]
     context_blocks = []
     for idx, ch in enumerate(capped_chunks, start=1):
-        snippet = (ch.get("content") or "")[:1100]
+        snippet = (ch.get("content") or "")[:snippet_limit]
         context_blocks.append(
             f"[{idx}] {ch.get('doc_title')} ({ch.get('doc_version')}, {ch.get('doc_status')}, "
             f"Ref {ch.get('page_or_slide')}, Owner {ch.get('owner_name')})\n{snippet}"
         )
 
+    src_range = f"[1]-[{len(capped_chunks)}]" if capped_chunks else "[1]"
+    cmp_guidance = (
+        "- When comparing or listing old vs. new docs, organize clearly by **Current Approved** vs. "
+        "**Under Review** vs. **Outdated / Superseded** documents, cite EVERY relevant old and new "
+        "document provided in Sources with its `[n]` marker, and include a compact comparison Markdown table.\n"
+        "- If the user asks for old/older versions of a product and only current version(s) exist in Sources, "
+        "state clearly that no older versions exist in the Knowledge Base.\n"
+        if is_cmp
+        else "- Use a compact Markdown table when comparing 2+ tiers, ranks, or versions.\n"
+    )
+
     system_prompt = (
         f"You are Synapse AI for TransUnion CIBIL ({user_role}). "
-        "Write in clean, executive Claude style using ONLY facts from sources [1]-[3].\n"
-        "Formatting rules:\n"
-        "- Give the direct answer first (no filler like 'Based on the provided context').\n"
-        "- Use crisp Markdown bullets (`- **Bold lead-in:** concise explanation`), one bullet per line.\n"
-        "- Use a compact Markdown table when comparing 2+ tiers, ranks, or versions.\n"
-        "- Cite [1], [2] immediately after facts. Never add outside knowledge.\n"
-        f'- Flag Outdated or Under Review sources explicitly. If unsupported, reply exactly: "{REFUSAL_MESSAGE}"'
+        f"Write in crisp, executive Claude style using ONLY facts from Sources {src_range}.\n"
+        "Formatting & grounding rules:\n"
+        "- Start directly with a clear 1-2 sentence executive answer (no filler like 'Based on the provided context').\n"
+        "- Follow with structured Markdown bullets (`- **Bold lead-in:** concise explanation`), one bullet per line, with proper spacing.\n"
+        f"{cmp_guidance}"
+        "- Cite with plain ASCII brackets `[1]`, `[2]`, ... immediately after facts (NEVER use `【1†...】`). Cite ONLY facts present in Sources; never add outside knowledge or fabricate versions.\n"
+        f'- Flag `Outdated` and `Under Review` sources explicitly. If Sources do not support the question, reply exactly: "{REFUSAL_MESSAGE}"'
     )
     history_block = ""
     if chat_history:
@@ -783,7 +1148,13 @@ def finalize_qa_answer(
     """Normalize citations/markdown and filter citations to ONLY actually cited sources."""
     answer = normalize_markdown(raw_answer) or REFUSAL_MESSAGE
     answer = re.sub(r"\[Source\s+(\d+)\]", r"[\1]", answer)
-    answer = re.sub(r"【(?:Source\s*)?(\d+)】", r"[\1]", answer)
+    answer = re.sub(r"【(?:Source\s*)?(\d+)(?:†[^】]*)?】", r"[\1]", answer)
+    # Expand comma-separated brackets like "[1, 2, 3]" into "[1][2][3]" so every cited doc maps cleanly
+    answer = re.sub(
+        r"\[(\d+(?:\s*,\s*\d+)+)\]",
+        lambda m: "".join(f"[{n.strip()}]" for n in m.group(1).split(",")),
+        answer,
+    )
 
     refused = "no approved document in your access scope answers this question" in answer.lower()
     confidence = _compute_grounding_confidence(query, capped_chunks, refused)
@@ -920,11 +1291,16 @@ def _build_financial_messages(
     user_role: str,
     chat_history: list[dict[str, str]] | None = None,
 ) -> list[dict[str, str]]:
-    """Build Tier 2 General Financial / Credit Bureau / RBI Intelligence prompt."""
+    """Build Tier 2 General Financial / Credit Bureau / RBI Intelligence prompt with strict anti-hallucination."""
     system_prompt = (
         f"You are Synapse AI, a senior credit-bureau and banking intelligence advisor for TransUnion CIBIL ({user_role}). "
         "The user asked a general financial, credit bureau, banking, RBI, risk, or analytics question not covered by an internal document.\n"
-        "Respond with executive Claude-style clarity:\n"
+        "CRITICAL ANTI-HALLUCINATION RULE:\n"
+        "- NEVER invent, guess, or fabricate definitions, score ranges, or platforms for unknown, fictional, "
+        "or unverified brand/product names (for example 'Bankai CIR' or made-up acronyms). If you are not 100% certain "
+        "a product or term exists in real-world banking/RBI/credit bureaus, reply ONLY with:\n"
+        f'  "{UNRECOGNIZED_TERM_MESSAGE}"\n\n'
+        "When the term IS a genuine financial/credit-bureau concept, respond with executive Claude-style clarity:\n"
         "1. Start immediately with a crisp 1-2 sentence plain-English definition (no robotic filler).\n"
         "2. Follow with 3-4 clean Markdown bullet points (`- **Bold lead-in:** explanation`, one bullet per line) "
         "covering how it works, typical score/metric ranges or thresholds, and why lenders/analysts care.\n"
@@ -1097,7 +1473,7 @@ def stream_answer(
                 "ordered_chunks": [],
                 "tokens_used": 0,
                 "cached": False,
-                "model": get_model_id("fast"),
+                "model": get_model_id("primary"),
                 "provider_used": "Groq",
                 "latency_ms": 0,
             }
@@ -1105,16 +1481,12 @@ def stream_answer(
         yield REFUSAL_MESSAGE
         return
 
-    status_priority = {"Approved": 0, "Under Review": 1, "Outdated": 2}
-    ordered_chunks = sorted(
-        chunks,
-        key=lambda c: status_priority.get(str(c.get("doc_status", "Approved")), 1),
-    )[:3]
+    ordered_chunks = _order_and_cap_chunks(query, chunks)
     trimmed_history = format_chat_history(history or [], max_turns=3, max_chars=250)
     history_sig = "|".join(f"{m['sender']}:{m['content'][:60]}" for m in trimmed_history)
     norm_q = re.sub(r"\s+", " ", (query or "").strip().lower())
     chunk_ids = tuple(str(c.get("chunk_id") or c.get("id") or i) for i, c in enumerate(ordered_chunks))
-    cache_key = (norm_q, user_role, "groq", chunk_ids + (history_sig,))
+    cache_key = (norm_q, user_role, "groq_p1", chunk_ids + (history_sig,))
 
     meta["ordered_chunks"] = ordered_chunks
 
@@ -1150,8 +1522,9 @@ def stream_answer(
     collected: list[str] = []
     meta["provider_used"] = "Groq"
     meta["cached"] = False
+    out_cap = 900 if is_version_comparison_query(query) else 650
 
-    for tok in _stream_groq(messages, meta):
+    for tok in _stream_groq(messages, meta, tier="primary", temperature=0.1, max_tokens=out_cap):
         collected.append(tok)
         yield tok
 
@@ -1188,17 +1561,18 @@ def _execute_qa_completion(
     chat_history: list[dict[str, str]] | None = None,
     provider: str | None = None,
 ) -> dict[str, Any]:
-    """Run the tight-budget fast-tier Q&A completion with automatic provider fallback."""
+    """Run executive Q&A completion on the primary Groq model with automatic fallback."""
     t0 = time.perf_counter()
     capped_chunks, messages = _build_qa_messages(
         query, ordered_chunks, user_role, chat_history=chat_history
     )
+    out_cap = 900 if is_version_comparison_query(query) else 650
 
     answer, tokens_used, model_id, provider_used = _call_with_fallback(
-        tier="fast",
+        tier="primary",
         messages=messages,
-        temperature=0.05,
-        max_tokens=300,
+        temperature=0.1,
+        max_tokens=out_cap,
         json_mode=False,
         provider=provider,
     )
@@ -1271,21 +1645,17 @@ def answer_with_citations(
             "latency_ms": 0,
             "tokens_used": 0,
             "cached": False,
-            "model": get_model_id("fast"),
+            "model": get_model_id("primary"),
             "provider_used": "Groq",
         }
 
-    status_priority = {"Approved": 0, "Under Review": 1, "Outdated": 2}
-    ordered_chunks = sorted(
-        chunks,
-        key=lambda c: status_priority.get(str(c.get("doc_status", "Approved")), 1),
-    )[:3]
+    ordered_chunks = _order_and_cap_chunks(query, chunks)
 
     trimmed_history = format_chat_history(chat_history or [], max_turns=3, max_chars=250)
     history_sig = "|".join(f"{m['sender']}:{m['content'][:60]}" for m in trimmed_history)
     norm_q = re.sub(r"\s+", " ", (query or "").strip().lower())
     chunk_ids = tuple(str(c.get("chunk_id") or c.get("id") or i) for i, c in enumerate(ordered_chunks))
-    cache_key = (norm_q, user_role, "groq", chunk_ids + (history_sig,))
+    cache_key = (norm_q, user_role, "groq_p1", chunk_ids + (history_sig,))
 
     if use_cache:
         now = time.time()
