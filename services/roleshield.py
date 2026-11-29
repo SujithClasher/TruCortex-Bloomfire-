@@ -342,3 +342,98 @@ def inspect_xlsx_sheets(xlsx_bytes: io.BytesIO) -> dict[str, list[list[str]]]:
     finally:
         wb.close()
     return sheets
+
+
+MIME_TYPES: dict[str, str] = {
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+
+
+def build_role_safe_docx(docx_bytes: io.BytesIO, active_role: str) -> tuple[io.BytesIO, list[str]]:
+    """Strip restricted paragraphs and tables from a master DOCX strictly in io.BytesIO."""
+    from docx import Document
+    from docx.oxml.table import CT_Tbl
+    from docx.oxml.text.paragraph import CT_P
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    docx_bytes.seek(0)
+    doc = Document(docx_bytes)
+    current_tag = "GENERAL"
+    hidden_sections: list[str] = []
+    to_remove: list[Any] = []
+
+    for child in list(doc.element.body.iterchildren()):
+        if isinstance(child, CT_P):
+            p = Paragraph(child, doc)
+            text = (p.text or "").strip()
+            if not text:
+                if not is_role_allowed(current_tag, active_role):
+                    to_remove.append(child)
+                continue
+            style_name = (p.style.name or "").lower() if p.style else ""
+            is_heading = style_name.startswith("heading") or style_name == "title"
+            detected = detect_section_tag(text)
+            if detected != "GENERAL":
+                current_tag = detected
+            elif is_heading:
+                current_tag = "GENERAL"
+            tag_to_check = detected if detected != "GENERAL" else current_tag
+            if not is_role_allowed(tag_to_check, active_role):
+                to_remove.append(child)
+                hidden_sections.append(text[:80])
+        elif isinstance(child, CT_Tbl):
+            tbl = Table(child, doc)
+            flat_texts: list[str] = []
+            for row in tbl.rows:
+                flat_texts.extend(c.text.strip() for c in row.cells)
+            detected = detect_section_tag(" ".join(flat_texts))
+            tag_to_check = detected if detected != "GENERAL" else current_tag
+            if not is_role_allowed(tag_to_check, active_role):
+                to_remove.append(child)
+                hidden_sections.append(f"Table [{tag_to_check}]")
+
+    for el in to_remove:
+        parent = el.getparent()
+        if parent is not None:
+            parent.remove(el)
+
+    out = io.BytesIO()
+    doc.save(out)
+    out.seek(0)
+    return out, hidden_sections
+
+
+def safe_download_filename(doc_title: str, active_role: str, file_ext: str) -> str:
+    """Return `<DocTitle>_<Role>_Safe.<ext>` cleanly sanitized for browser downloads."""
+    clean_title = re.sub(r"[^A-Za-z0-9._-]+", "_", (doc_title or "Document").strip()).strip("_")
+    clean_role = re.sub(r"[^A-Za-z0-9]+", "_", (active_role or "User").strip()).strip("_")
+    ext = (file_ext or "bin").lower().lstrip(".")
+    return f"{clean_title}_{clean_role}_Safe.{ext}"
+
+
+def build_role_safe_file(
+    raw_bytes: io.BytesIO,
+    file_ext: str,
+    active_role: str,
+) -> tuple[io.BytesIO, list[Any], str]:
+    """Return `(safe_bytes_io, hidden_items, mime_type)` strictly in memory for any supported doc."""
+    ext = (file_ext or "").lower().lstrip(".")
+    mime = MIME_TYPES.get(ext, "application/octet-stream")
+    if ext == "pptx":
+        safe_io, hidden = build_role_safe_pptx(raw_bytes, active_role)
+        return safe_io, hidden, mime
+    if ext == "pdf":
+        safe_io, hidden = build_role_safe_pdf(raw_bytes, active_role)
+        return safe_io, hidden, mime
+    if ext == "docx":
+        safe_io, hidden = build_role_safe_docx(raw_bytes, active_role)
+        return safe_io, hidden, mime
+
+    raw_bytes.seek(0)
+    copy_io = io.BytesIO(raw_bytes.read())
+    copy_io.seek(0)
+    return copy_io, [], mime

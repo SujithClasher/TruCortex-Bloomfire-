@@ -561,15 +561,45 @@ div.stButton > button:hover {
     box-shadow: 0 1px 4px rgba(6, 59, 92, 0.05);
 }
 
-/* Editorial Assistant Card */
+/* Editorial Assistant Card & Native st.container(border=True) styling */
+[data-testid="stVerticalBlockBorderWrapper"] {
+    background: #FFFFFF !important;
+    border: 1px solid #E2E8F0 !important;
+    border-radius: 16px !important;
+    padding: 18px !important;
+    box-shadow: 0 2px 10px rgba(6, 59, 92, 0.04) !important;
+}
 .tc-assistant-card {
     background: #FFFFFF;
     border: 1px solid #E6EEF4;
     border-radius: 16px;
-    padding: 20px;
+    padding: 18px;
     margin-bottom: 14px;
     box-shadow: 0 2px 10px rgba(6, 59, 92, 0.04);
     transition: all 0.18s ease;
+}
+.tc-inline-cites-hdr {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid #E2E8F0;
+    font-size: 0.78rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #063B5C;
+    margin-bottom: 6px;
+}
+.tc-inline-cite-label {
+    font-size: 0.84rem;
+    color: #0F2537;
+    padding: 4px 0;
+}
+.tc-dialog-cite-highlight {
+    background: #EBF7F9;
+    border: 1.5px solid #00A6CA;
+    border-radius: 14px;
+    padding: 16px 18px;
+    margin-bottom: 14px;
 }
 .tc-assistant-body {
     font-size: 0.95rem;

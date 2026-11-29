@@ -215,6 +215,107 @@ def _strip_reasoning_tags(text: str) -> str:
     return cleaned.strip()
 
 
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)+\s*\|?\s*$")
+
+
+def _normalize_pipe_row(line: str, is_sep: bool = False) -> str:
+    """Format a Markdown table row with canonical leading/trailing pipes and spacing."""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    cells = [c.strip() for c in s.split("|")]
+    if is_sep:
+        norm_cells = []
+        for c in cells:
+            left = ":" if c.startswith(":") else ""
+            right = ":" if c.endswith(":") else ""
+            norm_cells.append(f"{left}---{right}")
+        return "| " + " | ".join(norm_cells) + " |"
+    return "| " + " | ".join(cells) + " |"
+
+
+def normalize_markdown(md_text: str) -> str:
+    """Normalize LLM Markdown so bold spans, nested lists, and GFM tables render cleanly natively."""
+    text = _strip_reasoning_tags((md_text or "").replace("\r\n", "\n"))
+    text = re.sub(r"[\u2010\u2011]", "-", text)
+    text = re.sub(r"[\u202f\u00a0]", " ", text)
+    if not text:
+        return ""
+
+    parts = re.split(r"(```[\s\S]*?```)", text)
+    out_parts: list[str] = []
+
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out_parts.append(part)
+            continue
+
+        seg = part
+        # Expand inline/leading unicode bullets into valid Markdown lists
+        seg = re.sub(r"(?<=[^\n])\s+•\s+", "\n- ", seg)
+        seg = re.sub(r"(?m)^([ \t]*)•\s+", lambda m: ("  - " if m.group(1) else "- "), seg)
+
+        # Fix doubled/triple bold markers (e.g. ****How they work:** -> **How they work:**)
+        seg = re.sub(r"\*{3,}([^*\n]+?)\*{2,}", r"**\1**", seg)
+        seg = re.sub(r"\*{2}([^*\n]+?)\*{3,}", r"**\1**", seg)
+        seg = re.sub(r"(?<!\*)\*\*[ \t]+([^\*\n]+?)[ \t]*\*\*(?!\*)", r"**\1**", seg)
+        seg = re.sub(r"(?<!\*)\*\*([^\*\n]+?)[ \t]+\*\*(?!\*)", r"**\1**", seg)
+
+        # Un-collapse single-line pipe tables (e.g. "| A | B | | --- | --- | | 1 | 2 |")
+        expanded_lines: list[str] = []
+        for raw_line in seg.splitlines():
+            if "|" in raw_line and re.search(r"\|\s+\|\s*:?-{2,}:?", raw_line):
+                split_line = re.sub(r"\|\s+\|", "|\n|", raw_line)
+                expanded_lines.extend(split_line.splitlines())
+            else:
+                expanded_lines.append(raw_line)
+
+        # Ensure clean spacing & blank lines around table blocks and lists
+        norm_lines: list[str] = []
+        in_table = False
+        for i, line in enumerate(expanded_lines):
+            stripped = line.strip()
+            is_sep = bool(_TABLE_SEP_RE.match(stripped))
+            next_is_sep = (
+                i + 1 < len(expanded_lines)
+                and bool(_TABLE_SEP_RE.match(expanded_lines[i + 1].strip()))
+            )
+            has_pipe_row = (
+                is_sep
+                or next_is_sep
+                or (stripped.startswith("|") and stripped.count("|") >= 2)
+                or (in_table and stripped.count("|") >= 2)
+            )
+            if has_pipe_row:
+                if not in_table and norm_lines and norm_lines[-1].strip() != "":
+                    norm_lines.append("")
+                in_table = True
+                norm_lines.append(_normalize_pipe_row(stripped, is_sep=is_sep))
+                continue
+
+            if in_table:
+                in_table = False
+                if stripped != "":
+                    norm_lines.append("")
+
+            norm_lines.append(line)
+
+        seg = "\n".join(norm_lines)
+        # Ensure blank line before headings and before a new list (leaving multi-item lists tight)
+        seg = re.sub(r"(?m)([^\n])\n(#{1,4}\s+)", r"\1\n\n\2", seg)
+        seg = re.sub(
+            r"(?m)^(?!\s*(?:[-*+]|\d+\.)\s)([^\n]+)\n([ \t]*(?:[-*+]|\d+\.)\s)",
+            r"\1\n\n\2",
+            seg,
+        )
+        seg = re.sub(r"\n{3,}", "\n\n", seg)
+        out_parts.append(seg.strip())
+
+    return "\n\n".join(p for p in out_parts if p).strip()
+
+
 def _invoke_groq(
     *,
     tier: str,
@@ -591,6 +692,49 @@ def _build_qa_messages(
     return capped_chunks, messages
 
 
+def _lookup_doc_meta_map() -> dict[str, dict[str, Any]]:
+    """Best-effort cached lookup of {document_id: doc_row} for storage_path/file_ext enrichment."""
+    try:
+        from services.supabase_client import fetch_documents, is_configured
+
+        if not is_configured():
+            return {}
+        return {str(d["id"]): d for d in fetch_documents() if d.get("id")}
+    except Exception:
+        return {}
+
+
+def enrich_citations_with_doc_meta(citations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Ensure each citation dict includes storage_path & file_ext for View Doc and Role-Safe download."""
+    if not citations:
+        return []
+    need_lookup = any(
+        c.get("document_id") and (not c.get("storage_path") or not c.get("file_ext"))
+        for c in citations
+    )
+    doc_map = _lookup_doc_meta_map() if need_lookup else {}
+    enriched: list[dict[str, Any]] = []
+    for c in citations:
+        row = dict(c)
+        meta = doc_map.get(str(row.get("document_id") or ""), {})
+        if meta:
+            row.setdefault("storage_path", meta.get("storage_path"))
+            if not row.get("storage_path"):
+                row["storage_path"] = meta.get("storage_path")
+            if not row.get("file_ext"):
+                row["file_ext"] = meta.get("file_ext")
+            if not row.get("doc_title"):
+                row["doc_title"] = meta.get("title")
+            if not row.get("doc_version"):
+                row["doc_version"] = meta.get("version")
+            if not row.get("owner_name"):
+                row["owner_name"] = meta.get("owner_name")
+            if not row.get("doc_status"):
+                row["doc_status"] = meta.get("status")
+        enriched.append(row)
+    return enriched
+
+
 def finalize_qa_answer(
     query: str,
     raw_answer: str,
@@ -602,12 +746,10 @@ def finalize_qa_answer(
     model_id: str = "",
     provider_used: str = "Groq",
 ) -> dict[str, Any]:
-    """Normalize citations/typography and filter citations to ONLY actually cited sources."""
-    answer = (raw_answer or "").strip() or REFUSAL_MESSAGE
+    """Normalize citations/markdown and filter citations to ONLY actually cited sources."""
+    answer = normalize_markdown(raw_answer) or REFUSAL_MESSAGE
     answer = re.sub(r"\[Source\s+(\d+)\]", r"[\1]", answer)
     answer = re.sub(r"【(?:Source\s*)?(\d+)】", r"[\1]", answer)
-    answer = re.sub(r"[\u2010\u2011]", "-", answer)
-    answer = re.sub(r"[\u202f\u00a0]", " ", answer)
 
     refused = "no approved document in your access scope answers this question" in answer.lower()
     confidence = _compute_grounding_confidence(query, capped_chunks, refused)
@@ -633,10 +775,12 @@ def finalize_qa_answer(
         else:
             selected = []
 
-        citations = [
+        raw_citations = [
             {
                 "source_num": src_num,
                 "document_id": ch.get("document_id"),
+                "storage_path": ch.get("storage_path"),
+                "file_ext": ch.get("file_ext"),
                 "doc_title": ch.get("doc_title"),
                 "doc_version": ch.get("doc_version"),
                 "doc_status": ch.get("doc_status"),
@@ -649,6 +793,7 @@ def finalize_qa_answer(
             }
             for src_num, ch in selected
         ]
+        citations = enrich_citations_with_doc_meta(raw_citations)
 
     return {
         "answer": answer,
@@ -816,7 +961,7 @@ def stream_financial_answer(
         yield tok
 
     latency_ms = int((time.perf_counter() - t0) * 1000)
-    answer = "".join(collected).strip()
+    answer = normalize_markdown("".join(collected))
     if not answer:
         raise RuntimeError("Groq streaming completed with an empty financial answer.")
     if not meta.get("tokens_used"):
@@ -879,7 +1024,7 @@ def answer_general_financial(
     )
     latency_ms = int((time.perf_counter() - t0) * 1000)
     result = {
-        "answer": (answer or "").strip(),
+        "answer": normalize_markdown(answer),
         "citations": [],
         "confidence": "General Financial",
         "refused": False,

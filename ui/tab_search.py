@@ -11,12 +11,22 @@ import streamlit as st
 
 from services import ai_client, guardllm
 from services.embeddings import embed_query
-from services.roleshield import is_role_allowed
+from services.roleshield import (
+    build_role_safe_file,
+    inspect_docx_blocks,
+    inspect_pdf_pages,
+    inspect_pptx_slides,
+    inspect_xlsx_sheets,
+    is_role_allowed,
+    render_pdf_page_png,
+    safe_download_filename,
+)
 from services.supabase_client import (
     chat_tables_ready,
     check_restricted_match_exists,
     check_restricted_slide_exists,
     create_chat_session,
+    download_bytes,
     fetch_chat_messages,
     fetch_chat_sessions,
     get_active_token,
@@ -26,6 +36,7 @@ from services.supabase_client import (
     match_documents_hybrid_rls,
     update_chat_session_title,
 )
+from ui.icons import svg_icon
 from ui.styles import get_tu_icon_data_uri, render_typing_indicator_html, rerun_fragment
 
 
@@ -76,7 +87,7 @@ def _fetch_specific_slide_chunks(slide_num: int, doc_hint: str) -> list[dict[str
             client.table("document_chunks")
             .select(
                 "id, document_id, page_or_slide, section_tag, content, "
-                "documents!inner(title, version, status, owner_name, product_line)"
+                "documents!inner(title, version, status, owner_name, product_line, storage_path, file_ext)"
             )
             .eq("page_or_slide", slide_num)
             .execute()
@@ -94,6 +105,8 @@ def _fetch_specific_slide_chunks(slide_num: int, doc_hint: str) -> list[dict[str
                 {
                     "chunk_id": row["id"],
                     "document_id": row["document_id"],
+                    "storage_path": doc.get("storage_path"),
+                    "file_ext": doc.get("file_ext"),
                     "doc_title": title,
                     "doc_version": doc.get("version", ""),
                     "doc_status": doc.get("status", "Approved"),
@@ -148,8 +161,11 @@ def _persist_turn(
 ) -> str | None:
     """Persist masked user prompt + assistant reply to Supabase (or role-isolated fallback)."""
     role_key = f"{user_email}::{active_role}"
-    # Attach provider_used on citations so it persists cleanly across browser reloads
-    enriched_cits = [dict(c, provider_used=provider_used) for c in citations]
+    # Enrich storage_path/file_ext and provider_used so citations persist cleanly across reloads
+    enriched_cits = [
+        dict(c, provider_used=provider_used)
+        for c in ai_client.enrich_citations_with_doc_meta(citations)
+    ]
 
     if db_ready:
         if not session_id:
@@ -254,28 +270,318 @@ def _render_ai_usage_bar_html(
     )
 
 
-def _stylize_inline_citations(md_text: str) -> str:
-    """Normalize Markdown bullets, bold spans, and tables, and stylize [1], [2] citation chips."""
-    text = (md_text or "").replace("\r\n", "\n")
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-    # Expand inline unicode bullets collapsed on one line onto separate Markdown lines
-    text = re.sub(r"(?<=[^\n])\s+•\s+", "\n- ", text)
-    # Convert line-leading unicode bullets (e.g. '  • **CMR-1...**') into proper Markdown lists
-    text = re.sub(r"(?m)^(\s*)•\s+", lambda m: ("  - " if len(m.group(1)) > 0 else "- "), text)
-    # Remove stray whitespace inside **bold** markers so Markdown never leaves raw asterisks
-    text = re.sub(r"\*\*\s+([^\*\n]+?)\s*\*\*", r"**\1**", text)
-    text = re.sub(r"\*\*([^\*\n]+?)\s+\*\*", r"**\1**", text)
-    # Ensure a blank line before a list or Markdown table so CommonMark parses them properly
-    text = re.sub(r"(?m)([^\n])\n(- |\* |\d+\. |\|)", r"\1\n\n\2", text)
-    return re.sub(
-        r"\[(\d+)\]",
-        r'<span class="tc-cite-chip">[\1]</span>',
-        text,
-    )
+@st.cache_data(ttl=120, show_spinner=False)
+def _cached_role_safe_bytes(
+    storage_path: str,
+    file_ext: str,
+    active_role: str,
+) -> tuple[bytes, list[Any], str]:
+    """Build and cache a RoleShield-filtered document in memory (zero disk writes)."""
+    raw_io = download_bytes(storage_path)
+    safe_io, hidden, mime = build_role_safe_file(raw_io, file_ext, active_role)
+    return safe_io.getvalue(), hidden, mime
 
 
-def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
-    """Render a single persisted user or assistant message in Claude-style editorial layout."""
+@st.dialog("RoleShield Document Preview", width="large")
+def _open_doc_preview_dialog(cit: dict[str, Any], active_role: str, user_email: str) -> None:
+    """In-chat modal displaying a RoleShield-filtered slide/page preview with cited ref highlighted."""
+    enriched = ai_client.enrich_citations_with_doc_meta([cit])[0]
+    storage_path = str(enriched.get("storage_path") or "")
+    file_ext = str(enriched.get("file_ext") or "").lower().lstrip(".")
+    doc_title = str(enriched.get("doc_title") or "CIBIL Document")
+    doc_version = str(enriched.get("doc_version") or "")
+    doc_status = str(enriched.get("doc_status") or "Approved")
+    cited_ref = int(enriched.get("page_or_slide") or 1)
+
+    if not storage_path:
+        st.warning("Source binary metadata is unavailable for this citation.")
+        st.write(enriched.get("content") or "")
+        return
+
+    status_cls = "tc-pill-green" if doc_status == "Approved" else "tc-pill-amber"
+    top_l, top_r = st.columns([3.2, 1.5], vertical_alignment="center")
+    with top_l:
+        st.markdown(
+            f"<div style='font-weight:800; font-size:1.1rem; color:#063B5C;'>{html.escape(doc_title)} "
+            f"<span style='font-weight:500; color:#64748B;'>{html.escape(doc_version)}</span></div>"
+            f"<div style='margin-top:4px;'>"
+            f"<span class='tc-pill {status_cls}'>{html.escape(doc_status)}</span>"
+            f"<span class='tc-pill tc-pill-teal'>RoleShield: {html.escape(active_role)}</span>"
+            f"<span class='tc-pill tc-pill-navy'>Cited Ref: Slide/Page {cited_ref}</span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+    with top_r:
+        try:
+            safe_bytes, hidden_dl, mime = _cached_role_safe_bytes(storage_path, file_ext, active_role)
+            dl_name = safe_download_filename(doc_title, active_role, file_ext)
+            if st.download_button(
+                "Download Role-Safe Copy",
+                data=safe_bytes,
+                file_name=dl_name,
+                mime=mime,
+                type="primary",
+                icon=":material/download:",
+                key=f"dlg_dl_{enriched.get('document_id')}_{cited_ref}_{active_role}",
+                width="stretch",
+            ):
+                insert_audit_log(
+                    user_email=user_email,
+                    user_role=active_role,
+                    action_type="DOC_DOWNLOADED",
+                    masked_input=doc_title[:160],
+                    details=f"Downloaded {dl_name} from preview · stripped: {hidden_dl}",
+                )
+        except Exception as exc:
+            st.caption(f"Download unavailable: {exc}")
+
+    st.divider()
+    raw_io = download_bytes(storage_path)
+
+    if file_ext == "pptx":
+        slides = inspect_pptx_slides(raw_io, active_role)
+        total = len(slides)
+        hidden_nums = [s["slide_num"] for s in slides if not s["allowed"]]
+        permitted_cnt = total - len(hidden_nums)
+        if hidden_nums:
+            st.info(
+                f"RoleShield Active for **{active_role}**: Showing **{permitted_cnt} of {total}** slides · "
+                f"**{len(hidden_nums)}** restricted slide(s) masked (`Slides {', '.join(map(str, hidden_nums))}`)."
+            )
+        else:
+            st.success(f"RoleShield Active for **{active_role}**: All **{total}** slides authorized.")
+
+        def _render_pptx_slide_card(s: dict[str, Any], *, highlighted: bool = False) -> None:
+            tag = s["section_tag"]
+            if not s["allowed"]:
+                st.markdown(
+                    f"<div class='tc-slide-card tc-slide-hidden'>"
+                    f"<div><strong>{svg_icon('lock', 14, '#991B1B')}Slide {s['slide_num']} — Hidden Live by RoleShield ([{html.escape(tag)}])</strong></div>"
+                    f"<div style='font-size:0.84rem; margin-top:4px;'>Authorized only for: {html.escape(', '.join(s['allowed_roles']))}.</div>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+                return
+            wrap_cls = "tc-dialog-cite-highlight" if highlighted else "tc-slide-card tc-slide-general"
+            cite_badge = (
+                "<span class='tc-pill tc-pill-navy'>Cited Slide</span>"
+                if highlighted
+                else ""
+            )
+            tag_pill = (
+                f"<span class='tc-pill tc-pill-amber'>[{html.escape(tag)}]</span>"
+                if tag != "GENERAL"
+                else "<span class='tc-pill tc-pill-teal'>GENERAL</span>"
+            )
+            bullets = "\n".join(f"- {ln.lstrip('•-* ').strip()}" for ln in s.get("body_lines", []))
+            st.markdown(
+                f"<div class='{wrap_cls}'>"
+                f"<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;'>"
+                f"<strong style='color:#063B5C;'>Slide {s['slide_num']}: {html.escape(s['title'])}</strong>"
+                f"<div>{cite_badge}{tag_pill}</div>"
+                f"</div></div>",
+                unsafe_allow_html=True,
+            )
+            if bullets:
+                st.markdown(bullets)
+            for tbl in s.get("tables", []):
+                if tbl and len(tbl) > 1:
+                    import pandas as pd
+
+                    df = pd.DataFrame(tbl[1:], columns=tbl[0])
+                    st.dataframe(df, width="stretch", hide_index=True)
+
+        cited_slide = next((s for s in slides if s["slide_num"] == cited_ref), None)
+        if cited_slide:
+            st.markdown(f"#### Highlighted Cited Slide (Slide {cited_ref})")
+            _render_pptx_slide_card(cited_slide, highlighted=True)
+
+        st.markdown("#### Full Deck Slide-by-Slide Preview (RoleShield Applied)")
+        for s in slides:
+            if cited_slide and s["slide_num"] == cited_ref:
+                continue
+            _render_pptx_slide_card(s, highlighted=False)
+        return
+
+    if file_ext == "pdf":
+        pages = inspect_pdf_pages(raw_io, active_role)
+        total = len(pages)
+        hidden_pgs = [p["page_num"] for p in pages if not p["allowed"]]
+        st.info(
+            f"RoleShield Active for **{active_role}**: **{total - len(hidden_pgs)} of {total}** pages authorized"
+            + (f" · Hidden Live: Pages {', '.join(map(str, hidden_pgs))}." if hidden_pgs else ".")
+        )
+        png_bytes, meta = render_pdf_page_png(raw_io, cited_ref, active_role)
+        st.markdown(f"#### Highlighted Cited Page (Page {cited_ref})")
+        if png_bytes:
+            st.image(png_bytes, caption=f"Page {cited_ref} of {total}", width="stretch")
+        else:
+            st.markdown(
+                f"<div class='tc-slide-card tc-slide-hidden'>"
+                f"<strong>{svg_icon('lock', 14, '#991B1B')}Page {cited_ref} — Hidden Live by RoleShield ([{html.escape(meta['section_tag'])}])</strong>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        st.markdown("#### Page Directory")
+        for p in pages:
+            if p["allowed"]:
+                with st.expander(f"Page {p['page_num']} · [{p['section_tag']}]", expanded=False):
+                    st.write(p["text"][:1500])
+            else:
+                st.markdown(
+                    f"<div class='tc-slide-card tc-slide-hidden'>"
+                    f"<strong>{svg_icon('lock', 13, '#991B1B')}Page {p['page_num']} — Hidden Live by RoleShield ([{html.escape(p['section_tag'])}])</strong>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+        return
+
+    if file_ext == "docx":
+        blocks = inspect_docx_blocks(raw_io, active_role)
+        for blk in blocks:
+            if not blk["allowed"]:
+                st.markdown(
+                    f"<div class='tc-slide-card tc-slide-hidden'>"
+                    f"<strong>{svg_icon('lock', 13, '#991B1B')}Section Hidden Live by RoleShield ([{html.escape(blk['section_tag'])}])</strong>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+            elif blk["kind"] == "table" and blk.get("rows"):
+                import pandas as pd
+
+                rows = blk["rows"]
+                df = pd.DataFrame(rows[1:], columns=rows[0]) if len(rows) > 1 else pd.DataFrame(rows)
+                st.dataframe(df, width="stretch", hide_index=True)
+            elif blk["kind"] == "h1":
+                st.markdown(f"### {blk['text']}")
+            elif blk["kind"] == "h2":
+                st.markdown(f"#### {blk['text']}")
+            else:
+                st.write(blk["text"])
+        return
+
+    if file_ext == "xlsx":
+        import pandas as pd
+
+        sheets = inspect_xlsx_sheets(raw_io)
+        for s_name, rows in sheets.items():
+            st.markdown(f"**Sheet: {s_name}**")
+            if rows and len(rows) > 1:
+                st.dataframe(pd.DataFrame(rows[1:], columns=rows[0]), width="stretch", hide_index=True)
+        return
+
+    st.write(enriched.get("content") or "")
+
+
+def _render_doc_action_buttons(
+    cit: dict[str, Any],
+    *,
+    view_key: str,
+    dl_key: str,
+    active_role: str,
+    user_email: str,
+) -> None:
+    """Render paired `View Doc` modal trigger and `Download Role-Safe Copy` button."""
+    storage_path = str(cit.get("storage_path") or "")
+    file_ext = str(cit.get("file_ext") or "").lower().lstrip(".")
+    doc_title = str(cit.get("doc_title") or "Document")
+    cited_ref = int(cit.get("page_or_slide") or 1)
+
+    c_view, c_dl = st.columns(2, gap="small")
+    with c_view:
+        if st.button(
+            "View Doc",
+            key=view_key,
+            icon=":material/preview:",
+            width="stretch",
+            disabled=not bool(cit.get("document_id")),
+        ):
+            insert_audit_log(
+                user_email=user_email,
+                user_role=active_role,
+                action_type="DOC_VIEWED",
+                masked_input=f"{doc_title} (Slide/Page {cited_ref})"[:180],
+                details=f"Opened in-chat preview modal ({active_role})",
+            )
+            _open_doc_preview_dialog(cit, active_role, user_email)
+    with c_dl:
+        if storage_path and file_ext:
+            try:
+                safe_bytes, hidden_items, mime = _cached_role_safe_bytes(
+                    storage_path, file_ext, active_role
+                )
+                dl_name = safe_download_filename(doc_title, active_role, file_ext)
+                if st.download_button(
+                    "Download Role-Safe Copy",
+                    data=safe_bytes,
+                    file_name=dl_name,
+                    mime=mime,
+                    icon=":material/download:",
+                    key=dl_key,
+                    width="stretch",
+                ):
+                    insert_audit_log(
+                        user_email=user_email,
+                        user_role=active_role,
+                        action_type="DOC_DOWNLOADED",
+                        masked_input=doc_title[:160],
+                        details=f"Downloaded {dl_name} · stripped: {hidden_items}",
+                    )
+            except Exception:
+                st.button(
+                    "Download Role-Safe Copy",
+                    key=f"{dl_key}_na",
+                    disabled=True,
+                    width="stretch",
+                )
+        else:
+            st.button(
+                "Download Role-Safe Copy",
+                key=f"{dl_key}_missing",
+                disabled=True,
+                width="stretch",
+            )
+
+
+def _render_inline_citations_strip(
+    cits: list[dict[str, Any]],
+    scope_key: str,
+    active_role: str,
+    user_email: str,
+) -> None:
+    """Render an inline Citations Strip with View Doc + Download Role-Safe Copy at card bottom."""
+    enriched_cits = ai_client.enrich_citations_with_doc_meta(cits)
+    if not enriched_cits:
+        return
+    st.markdown('<div class="tc-inline-cites-hdr">Cited Sources</div>', unsafe_allow_html=True)
+    for i, cit in enumerate(enriched_cits):
+        lbl_col, act_col = st.columns([1.35, 1.65], vertical_alignment="center")
+        with lbl_col:
+            title = html.escape(str(cit.get("doc_title") or "Source"))
+            ver = html.escape(str(cit.get("doc_version") or ""))
+            ref = cit.get("page_or_slide") or 1
+            st.markdown(
+                f"<div class='tc-inline-cite-label'><strong>[{cit['source_num']}]</strong> {title} "
+                f"<span style='color:#64748B;'>{ver} · Slide/Page {ref}</span></div>",
+                unsafe_allow_html=True,
+            )
+        with act_col:
+            _render_doc_action_buttons(
+                cit,
+                view_key=f"inline_view_{scope_key}_{i}_{cit.get('document_id')}_{ref}",
+                dl_key=f"inline_dl_{scope_key}_{i}_{cit.get('document_id')}_{ref}",
+                active_role=active_role,
+                user_email=user_email,
+            )
+
+
+def _render_saved_message(
+    msg: dict[str, Any],
+    idx: int,
+    active_role: str = "Product",
+    user_email: str = "",
+) -> None:
+    """Render a persisted user or assistant message cleanly using native st.markdown."""
     if msg.get("sender") == "user":
         st.markdown(
             f'<div class="tc-chat-user-wrap"><div class="tc-chat-user">{html.escape(msg.get("content", ""))}</div></div>',
@@ -283,11 +589,11 @@ def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
         )
         return
 
-    cits = msg.get("citations_json") or []
+    cits = ai_client.enrich_citations_with_doc_meta(msg.get("citations_json") or [])
     conf = msg.get("confidence") or "Medium"
     tok = int(msg.get("tokens_used") or 0)
     lat_s = (int(msg.get("latency_ms") or 0)) / 1000.0
-    content = msg.get("content") or ""
+    content = ai_client.normalize_markdown(msg.get("content") or "")
     msg_id = msg.get("id", f"local_{idx}")
     default_provider = "Groq" if conf == "General Financial" else "Synapse AI"
     provider_used = (
@@ -297,7 +603,6 @@ def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
         or default_provider
     )
 
-    # Distinct refined callout cards for RoleShield blocks & Out-of-Scope KB refusals
     if conf == "RoleShield Blocked":
         st.markdown(
             f"""
@@ -343,7 +648,6 @@ def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
         )
         return
 
-    # Editorial Assistant Card (Claude-inspired)
     all_approved = bool(cits) and all(c.get("doc_status") == "Approved" for c in cits)
     if conf == "Guide":
         badge_cls = "tc-pill-green"
@@ -366,7 +670,6 @@ def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
         footer_parts.append(f"{lat_s:.1f}s")
     footer_text = " · ".join(footer_parts)
 
-    styled_md = _stylize_inline_citations(content)
     tier2_notice_html = (
         '<div class="tc-tier2-notice">'
         '<strong>External Credit &amp; Banking Intelligence:</strong> Not sourced from internal TransUnion CIBIL documents. '
@@ -389,7 +692,10 @@ def _render_saved_message(msg: dict[str, Any], idx: int) -> None:
             """,
             unsafe_allow_html=True,
         )
-        st.markdown(styled_md, unsafe_allow_html=True)
+        st.markdown(content)
+
+        if cits:
+            _render_inline_citations_strip(cits, f"msg_{idx}", active_role, user_email)
 
         foot_l, foot_r = st.columns([5, 1])
         with foot_l:
@@ -448,7 +754,12 @@ def _stream_and_persist_turn(
             latency_ms=1,
             provider_used="Synapse Guide",
         )
-        _render_saved_message({"sender": "user", "content": raw_query.strip()}, 0)
+        _render_saved_message(
+            {"sender": "user", "content": raw_query.strip()},
+            0,
+            active_role=active_role,
+            user_email=user_email,
+        )
         _render_saved_message(
             {
                 "sender": "assistant",
@@ -460,6 +771,8 @@ def _stream_and_persist_turn(
                 "provider_used": "Synapse Guide",
             },
             1,
+            active_role=active_role,
+            user_email=user_email,
         )
         return
 
@@ -498,11 +811,13 @@ def _stream_and_persist_turn(
         live_header_slot.markdown(_header_markup(verifying_pill_html), unsafe_allow_html=True)
         live_notice_slot = st.empty()
         live_usage_slot = st.empty()
-        live_body_slot = st.empty()
-        live_body_slot.markdown(
-            render_typing_indicator_html("Verifying with GuardLLM & RoleShield..."),
+        status_slot = st.empty()
+        status_slot.markdown(
+            render_typing_indicator_html("1/3 GuardLLM PII check..."),
             unsafe_allow_html=True,
         )
+        live_body_slot = st.empty()
+        live_cites_slot = st.empty()
         live_footer_slot = st.empty()
 
         # Step 1: GuardLLM deterministic regex check (0 LLM tokens)
@@ -561,8 +876,8 @@ def _stream_and_persist_turn(
             return
 
         # Step 2: Conditional rewrite + RoleShield + Hybrid pgvector Retrieval
-        live_body_slot.markdown(
-            render_typing_indicator_html("Checking RoleShield & Enterprise KB..."),
+        status_slot.markdown(
+            render_typing_indicator_html("2/3 Searching CIBIL docs with RoleShield..."),
             unsafe_allow_html=True,
         )
         search_query, rewrite_tokens = ai_client.rewrite_followup_query(
@@ -677,7 +992,7 @@ def _stream_and_persist_turn(
             live_card_slot.error("Synapse AI service is not configured yet.")
             return
 
-        # Step 3: Transition smoothly from pulsing dots to live streaming in the exact same slot
+        # Step 3: Transition smoothly from pulsing dots to live streaming in the exact same container
         stream_meta: dict[str, Any] = {}
         is_tier2 = route_tier == 2
         stream_pill = tier2_pill_html if is_tier2 else tier1_pill_html
@@ -687,6 +1002,10 @@ def _stream_and_persist_turn(
         live_header_slot.markdown(_header_markup(stream_pill), unsafe_allow_html=True)
         if is_tier2:
             live_notice_slot.markdown(tier2_notice_markup, unsafe_allow_html=True)
+        status_slot.markdown(
+            render_typing_indicator_html("3/3 Streaming Synapse AI..."),
+            unsafe_allow_html=True,
+        )
         live_usage_slot.markdown(
             _render_ai_usage_bar_html(
                 streaming=True,
@@ -697,6 +1016,7 @@ def _stream_and_persist_turn(
         )
 
         try:
+            status_slot.empty()
             with live_body_slot.container():
                 if is_tier2:
                     raw_streamed = st.write_stream(
@@ -787,12 +1107,19 @@ def _stream_and_persist_turn(
         total_tokens = rewrite_tokens + int(finalized.get("tokens_used", 0))
         provider_used = str(finalized.get("provider_used", "Groq"))
         lat_s = total_ms / 1000.0
+        clean_answer = ai_client.normalize_markdown(finalized["answer"]) or finalized["answer"]
+        cits = ai_client.enrich_citations_with_doc_meta(finalized["citations"])
+        new_asst_idx = len(history) + 1
 
-        # Render final formatted markdown + inline citations, AI Usage bar, and Copy popover cleanly in place
-        live_body_slot.markdown(_stylize_inline_citations(finalized["answer"]), unsafe_allow_html=True)
+        # Render normalized native Markdown (clean bold, bullets & GFM tables), Inline Citations Strip, AI Usage & Copy
+        live_body_slot.markdown(clean_answer)
         live_usage_slot.empty()
+        if cits:
+            with live_cites_slot.container():
+                _render_inline_citations_strip(
+                    cits, f"msg_{new_asst_idx}", active_role, user_email
+                )
 
-        cits = finalized["citations"]
         if is_tier2:
             footer_label = f"General Financial Intelligence · {provider_used} · {lat_s:.1f}s"
         else:
@@ -811,7 +1138,7 @@ def _stream_and_persist_turn(
             with fr:
                 with st.popover("Copy", icon=":material/content_copy:", width="stretch"):
                     st.caption("Copy clean response text:")
-                    st.code(finalized["answer"], language=None)
+                    st.code(clean_answer, language=None)
 
     token_note = (
         f"Cached · {rewrite_tokens} tokens"
@@ -834,7 +1161,7 @@ def _stream_and_persist_turn(
         active_role=active_role,
         session_id=session_id,
         masked_user_text=guard.masked_text,
-        assistant_text=finalized["answer"],
+        assistant_text=clean_answer,
         citations=cits,
         confidence="Out of Scope" if finalized.get("refused") else finalized["confidence"],
         tokens_used=total_tokens,
@@ -842,27 +1169,31 @@ def _stream_and_persist_turn(
         provider_used=provider_used,
     )
 
-    # Update Cited Sources rail smoothly in place without any page/fragment rerun
+    # Update Cited Sources rail smoothly in the same @st.fragment pass
     if src_rail_slot is not None:
         if cits:
             with src_rail_slot.container():
-                _render_sources_rail(cits, key_prefix="live")
+                _render_sources_rail(
+                    cits,
+                    key_prefix=f"turn_{new_asst_idx}",
+                    active_role=active_role,
+                    user_email=user_email,
+                )
         else:
             src_rail_slot.empty()
-    elif cits:
-        with st.expander(f"Cited Sources ({len(cits)})", expanded=True):
-            for cit in cits:
-                st.markdown(
-                    f"**[{cit['source_num']}] {html.escape(str(cit.get('doc_title', '')))}** "
-                    f"({html.escape(str(cit.get('doc_version', '')))}) · Slide/Page {cit.get('page_or_slide')}"
-                )
 
 
-def _render_sources_rail(citations: list[dict[str, Any]], key_prefix: str = "hist") -> None:
-    """Render the sticky Cited Sources Inspector rail."""
+def _render_sources_rail(
+    citations: list[dict[str, Any]],
+    key_prefix: str = "hist",
+    active_role: str = "Product",
+    user_email: str = "",
+) -> None:
+    """Render the sticky Cited Sources Inspector rail with View Doc & Role-Safe Download."""
+    enriched_cits = ai_client.enrich_citations_with_doc_meta(citations)
     st.markdown('<div class="tc-sources-sticky">', unsafe_allow_html=True)
-    st.markdown(f"#### Cited Sources ({len(citations)})")
-    for cit in citations:
+    st.markdown(f"#### Cited Sources ({len(enriched_cits)})")
+    for i, cit in enumerate(enriched_cits):
         tag = cit.get("section_tag", "GENERAL")
         tag_badge = (
             f'<span class="tc-pill tc-pill-amber">{html.escape(tag)}</span>'
@@ -905,16 +1236,14 @@ def _render_sources_rail(citations: list[dict[str, Any]], key_prefix: str = "his
         with st.expander(f"View exact excerpt [{cit['source_num']}]"):
             st.write(display_excerpt)
         if cit.get("document_id"):
-            if st.button(
-                f"Open Live View (Slide/Page {cit['page_or_slide']})",
-                key=f"open_live_src_{key_prefix}_{cit['source_num']}_{cit.get('document_id')}_{cit.get('page_or_slide')}",
-                icon=":material/visibility:",
-                width="stretch",
-            ):
-                st.session_state["roleshield_selected_doc_id"] = cit["document_id"]
-                st.session_state["roleshield_selected_page"] = int(cit.get("page_or_slide") or 1)
-                st.session_state["active_nav"] = "roleshield"
-                st.rerun(scope="app")
+            ref = cit.get("page_or_slide")
+            _render_doc_action_buttons(
+                cit,
+                view_key=f"rail_view_{key_prefix}_{i}_{cit.get('document_id')}_{ref}",
+                dl_key=f"rail_dl_{key_prefix}_{i}_{cit.get('document_id')}_{ref}",
+                active_role=active_role,
+                user_email=user_email,
+            )
     st.markdown("</div>", unsafe_allow_html=True)
 
 
@@ -962,9 +1291,11 @@ def _render_search_fragment(active_role: str, user_email: str, guard_mode: str) 
     engine_label = "Groq Fast"
 
     latest_citations: list[dict[str, Any]] = []
-    for m in reversed(messages):
-        if m.get("sender") == "assistant":
-            latest_citations = m.get("citations_json") or []
+    last_asst_idx = -1
+    for rev_i in range(len(messages) - 1, -1, -1):
+        if messages[rev_i].get("sender") == "assistant":
+            latest_citations = messages[rev_i].get("citations_json") or []
+            last_asst_idx = rev_i
             break
 
     guard_banner_slot = st.empty()
@@ -987,7 +1318,7 @@ def _render_search_fragment(active_role: str, user_email: str, guard_mode: str) 
     src_rail_slot = None
     welcome_slot = None
 
-    # Empty Chat State: spacious centered Claude-style welcome (Sources rail hidden)
+    # Empty Chat State: spacious centered Claude-style welcome (Sources rail activates on submit)
     if had_welcome_view:
         welcome_slot = st.empty()
         with welcome_slot.container():
@@ -1084,28 +1415,30 @@ def _render_search_fragment(active_role: str, user_email: str, guard_mode: str) 
                 width="stretch",
             )
         with tb3:
-            show_sources = True
-            if latest_citations:
-                show_sources = st.toggle(
-                    f"Sources ({len(latest_citations)})",
-                    value=True,
-                    key=f"show_sources_{active_role}",
-                )
-            else:
-                show_sources = False
+            show_sources = st.toggle(
+                f"Sources ({len(latest_citations)})",
+                value=True,
+                key=f"show_sources_{active_role}",
+            )
 
-        # Active Chat Canvas: 68% Editorial Chat / 32% Sticky Sources Inspector
-        if show_sources and latest_citations:
-            chat_col, src_col = st.columns([0.68, 0.32], gap="large")
+        # Active Chat Canvas: 65% Editorial Chat / 35% Sticky Sources Inspector in the same fragment
+        if show_sources:
+            chat_col, src_col = st.columns([0.65, 0.35], gap="large")
             src_rail_slot = src_col.empty()
-            with src_rail_slot.container():
-                _render_sources_rail(latest_citations)
+            if latest_citations:
+                with src_rail_slot.container():
+                    _render_sources_rail(
+                        latest_citations,
+                        key_prefix=f"turn_{last_asst_idx}",
+                        active_role=active_role,
+                        user_email=user_email,
+                    )
         else:
             _, chat_col, _ = st.columns([0.08, 0.84, 0.08])
 
         with chat_col:
             for idx, msg in enumerate(messages):
-                _render_saved_message(msg, idx)
+                _render_saved_message(msg, idx, active_role=active_role, user_email=user_email)
             live_turn_slot = st.container()
 
     if pending_prompt:
@@ -1138,19 +1471,38 @@ def _render_search_fragment(active_role: str, user_email: str, guard_mode: str) 
         unsafe_allow_html=True,
     )
     if user_prompt and user_prompt.strip():
-        with live_turn_slot:
-            _stream_and_persist_turn(
-                raw_query=user_prompt.strip(),
-                active_role=active_role,
-                user_email=user_email,
-                guard_mode=guard_mode,
-                db_ready=db_ready,
-                session_id=selected_id,
-                history=messages,
-                guard_banner_slot=guard_banner_slot,
-                src_rail_slot=src_rail_slot,
-                welcome_slot=welcome_slot,
-            )
+        if had_welcome_view and st.session_state.get(f"show_sources_{active_role}", True):
+            if welcome_slot is not None:
+                welcome_slot.empty()
+            w_chat_col, w_src_col = live_turn_slot.columns([0.65, 0.35], gap="large")
+            w_src_slot = w_src_col.empty()
+            with w_chat_col:
+                _stream_and_persist_turn(
+                    raw_query=user_prompt.strip(),
+                    active_role=active_role,
+                    user_email=user_email,
+                    guard_mode=guard_mode,
+                    db_ready=db_ready,
+                    session_id=selected_id,
+                    history=messages,
+                    guard_banner_slot=guard_banner_slot,
+                    src_rail_slot=w_src_slot,
+                    welcome_slot=None,
+                )
+        else:
+            with live_turn_slot:
+                _stream_and_persist_turn(
+                    raw_query=user_prompt.strip(),
+                    active_role=active_role,
+                    user_email=user_email,
+                    guard_mode=guard_mode,
+                    db_ready=db_ready,
+                    session_id=selected_id,
+                    history=messages,
+                    guard_banner_slot=guard_banner_slot,
+                    src_rail_slot=src_rail_slot,
+                    welcome_slot=welcome_slot,
+                )
 
 
 def render_search_tab(active_role: str, user_email: str, guard_mode: str) -> None:
